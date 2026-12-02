@@ -1,6 +1,7 @@
 /* Détecteur de pose : dans un Web Worker si possible (l'affichage reste fluide),
    sinon sur le fil principal. Même interface dans les deux cas. */
-export const MP_VERSION = '0.10.21';
+const MP_Q = new URLSearchParams(location.search).get('mp');
+export const MP_VERSION = /^[\d.]+(-rc\.\d+)?$/.test(MP_Q || '') ? MP_Q : '0.10.21';
 export const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
 export const modelUrl = k => `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${k}/float16/latest/pose_landmarker_${k}.task`;
 

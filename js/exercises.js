@@ -25,6 +25,8 @@ export const ICON = {
   burpees: '<circle cx="12" cy="3" r="2"/><path d="M12 5v7l-3 5M12 12l3 5M12 7l-5-4M12 7l5-4M3 21h7M14 21h7"/>',
   highknees: '<circle cx="11" cy="3.5" r="2"/><path d="M11 6v7l5-1v5M11 13v8M11 8l-4 3M11 8l4 2"/>',
   auto: '<circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/>',
+  univ: '<path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3"/><path d="M18 3v4h-4M6 21v-4h4"/>',
+  custom: '<path d="M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.5 6.7 19.4l1.2-6L3.4 9.3l6-.7z"/>',
   pose: '<circle cx="12" cy="4" r="2"/><path d="M12 6v7l-4 8M12 13l5 3 2 5M12 8l-6 3M12 8l5-4"/><path d="M3 21h4" stroke-dasharray="2 2"/>'
 };
 
@@ -33,7 +35,7 @@ export const CATEGORIES = [
   ['Haut du corps', ['pushup', 'pullup', 'dips', 'press', 'curl']],
   ['Abdos & gainage', ['situp', 'plank', 'climbers']],
   ['Cardio', ['jacks', 'burpees', 'highknees']],
-  ['Libre', ['auto', 'pose']]
+  ['Libre', ['auto', 'univ', 'pose']]
 ];
 
 /* c = contexte d'analyse (voir app.js : makeCtx). Angles en degrés, calculés en 3D. */
@@ -149,11 +151,13 @@ export const EX = {
     metricLR: c => c.each(s => c.A(s.s, s.h, s.k)), labels: [25, 26], checks: [] },
   auto: { name: 'Auto', mode: 'auto', view: 'any', full: true, hint: 'Commence ton exercice : je le reconnais tout seul en 2 à 3 secondes.',
     joints: { l: [11, 23, 25, 27], r: [12, 24, 26, 28] }, checks: [] },
+  univ: { name: 'Mouvement libre', mode: 'univ', view: 'any', full: true, hint: 'N\'importe quel mouvement répétitif : je compte les cycles sans connaître l\'exercice (contrôle, échauffement, Tai-chi…).',
+    joints: { l: [11, 13, 23, 25], r: [12, 14, 24, 26] }, checks: [] },
   pose: { name: 'Imiter', mode: 'match', view: 'any', full: true, hint: 'Capture une ou plusieurs poses de référence, puis reproduis-les.',
     joints: { l: [11, 13, 23, 25], r: [12, 14, 24, 26] }, checks: [] }
 };
 
-export const FAULT_LABEL = { lean: 'buste penché', valgus: 'genoux rentrés', sag: 'hanches basses', pike: 'hanches hautes', drift: 'coude décollé', swing: 'élan',
+export const FAULT_LABEL = { shape: 'forme différente du modèle', lean: 'buste penché', valgus: 'genoux rentrés', sag: 'hanches basses', pike: 'hanches hautes', drift: 'coude décollé', swing: 'élan',
   arch: 'dos cambré', asym: 'asymétrie', legs: 'jambes', tempo: 'trop rapide', hold: 'pas de pause', kneebend: 'genoux trop pliés', round: 'dos arrondi',
   kip: 'balancement', feet: 'pieds décollés', jump: 'saut final', high: 'trop haut', low: 'trop bas', partial: 'amplitude' };
 
