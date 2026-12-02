@@ -1,0 +1,825 @@
+import { Detector } from './detector.js';
+import { EX, SIDE, ICON, CATEGORIES, CIRCUITS, FAULT_LABEL, MATCH_ANGLES, MATCH_HL } from './exercises.js';
+
+/* ============ utilitaires ============ */
+const Q = new URLSearchParams(location.search);
+const BENCH = Q.has('bench');
+const DEBUG = Q.has('debug') || BENCH;
+const dbg = { log: [], reps: [] };
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('stancio.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('stancio.' + k, JSON.stringify(v)); } catch {} }
+};
+const median = a => { const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
+const COL = ['#ff5c39', '#3aa0ff'];
+const PNAME = ['Gauche', 'Droite'];
+const video = $('video'), cv = $('cv'), g = cv.getContext('2d');
+let benchDims = null;
+
+/* ============ géométrie ============ */
+const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [27, 31], [28, 32], [27, 29], [28, 30], [29, 31], [30, 32]];
+const JOINTS = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 31, 32];
+function ang(a, b, c) {
+  const x1 = a.x - b.x, y1 = a.y - b.y, z1 = (a.z || 0) - (b.z || 0), x2 = c.x - b.x, y2 = c.y - b.y, z2 = (c.z || 0) - (b.z || 0);
+  const m = Math.hypot(x1, y1, z1) * Math.hypot(x2, y2, z2) || 1;
+  return Math.acos(clamp((x1 * x2 + y1 * y2 + z1 * z2) / m, -1, 1)) * 57.2958;
+}
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: ((a.z || 0) + (b.z || 0)) / 2 });
+
+function makeCtx(pl, ex) {
+  const w = pl.sm.w, n = pl.sm.n;
+  const vw = benchDims ? benchDims[0] : (video.videoWidth || 1), vh = benchDims ? benchDims[1] : (video.videoHeight || 1);
+  const vis = i => n[i].visibility ?? 1;
+  const sideVis = s => { const js = ex.joints?.[s] || []; return js.length ? js.reduce((t, i) => t + vis(i), 0) / js.length : 1; };
+  const vL = sideVis('l'), vR = sideVis('r');
+  const both = Math.min(vL, vR) > .7, best = vL >= vR ? 'l' : 'r';
+  const A = (a, b, c) => ang(w[a], w[b], w[c]);
+  const px = p => ({ x: p.x * vw, y: p.y * vh });
+  const shW = Math.abs(n[11].x - n[12].x) * vw;
+  const torso = (() => { const a = px(mid(n[11], n[12])), b = px(mid(n[23], n[24])); return Math.hypot(a.x - b.x, a.y - b.y) || 1; })();
+  const ratio = shW / torso;
+  const c = {
+    w, n, A, vis, both, best, visible: Math.max(vL, vR), ratio,
+    view: ratio > .42 ? 'front' : ratio < .3 ? 'side' : 'three',
+    bi: f => both ? (f(SIDE.l) + f(SIDE.r)) / 2 : f(SIDE[best]),
+    each: f => [f(SIDE.l), f(SIDE.r)],
+    lean() { const sh = mid(w[11], w[12]), hp = mid(w[23], w[24]); return ang({ x: hp.x, y: hp.y - 1, z: hp.z }, hp, sh); },
+    horizontal() { const S = SIDE[best], a = px(n[S.s]), b = px(n[S.a]); return Math.abs(a.y - b.y) < Math.abs(a.x - b.x) * .62; },
+    standing() { const S = SIDE[best]; return !c.horizontal() && n[S.h].y < n[S.k].y && A(S.s, S.h, S.k) > 145 && A(S.h, S.k, S.a) > 145; },
+    lying() { const S = SIDE[best], h = px(n[S.h]), a = px(n[S.a]), k = px(n[S.k]); const leg = Math.hypot(h.x - k.x, h.y - k.y) + Math.hypot(k.x - a.x, k.y - a.y); return Math.abs(h.y - a.y) < .35 * leg; },
+    dx: (i, j) => Math.abs(n[i].x - n[j].x) * vw,
+    above: (i, j, m = 0) => n[i].y < n[j].y - m,
+    hipOffset() { const S = SIDE[best], a = px(n[S.s]), b = px(n[S.a]), h = px(n[S.h]); const t = (h.x - a.x) / ((b.x - a.x) || 1); const yl = a.y + t * (b.y - a.y); return (yl - h.y) / (Math.hypot(b.x - a.x, b.y - a.y) || 1); }
+  };
+  return c;
+}
+
+/* ============ joueurs ============ */
+const newRep = () => ({ phase: 'rest', p: 0, max: 0, t0: 0, tLeave: 0, tPeak: 0, hold: 0, lastT: 0, faults: new Set(), frames: [], restExt: null, vRest: null, vPeak: null, full: false });
+class Player {
+  constructor(i) { this.i = i; this.sm = null; this.lastSeen = 0; this.cal = {}; this.resetSession(); }
+  resetSession() {
+    this.S = { reps: 0, good: 0, partial: 0, list: [], faults: {}, hold: 0, clean: 0, durs: [] };
+    this.base = { reps: 0, good: 0, hold: 0 }; this.replays = []; this.steps = [];
+    this.poseIdx = 0; this.poseHold = 0; this.resetRep();
+  }
+  resetRep() { this.rep = newRep(); this.alt = [newRep(), newRep()]; this.seq = { s: 0, t0: 0, upT: 0, frames: [], faults: new Set(), jump: false }; this.bad = {}; this.hl = new Set(); this.viewBad = 0; this.p = 0; this.labels = []; this.match = null; }
+  mark() { this.base = { reps: this.S.reps, good: this.S.good, hold: this.S.hold }; }
+  get blockReps() { return this.S.reps - this.base.reps; }
+  get blockGood() { return this.S.good - this.base.good; }
+  get blockHold() { return this.S.hold - this.base.hold; }
+}
+const players = [new Player(0), new Player(1)];
+
+/* ============ état ============ */
+const st = {
+  ex: EX[store.get('ex', 'squat')] ? store.get('ex', 'squat') : 'squat', mode: 'free', circuit: null, stepIdx: 0, duel: false,
+  phase: 'idle', paused: false, sessionStart: 0, block: null, placeOkT: 0, set: 1
+};
+const active = () => st.duel ? players : [players[0]];
+const exDef = () => EX[st.ex];
+const settings = () => ({ reps: +$('setReps').value || 12, sets: +$('setSets').value || 3, rest: Math.max(0, +$('setRest').value || 0), hold: +$('setHold').value || 45 });
+const counting = () => st.phase === 'run' && !st.paused;
+let poses = store.get('poses', []);
+
+/* ============ voix, sons, consignes ============ */
+let ac;
+function beep(f = 880, d = .09, v = .15) {
+  if (BENCH) return;
+  try { ac ??= new AudioContext(); const o = ac.createOscillator(), gn = ac.createGain(); o.frequency.value = f; gn.gain.value = v; o.connect(gn).connect(ac.destination); o.start(); gn.gain.exponentialRampToValueAtTime(.0001, ac.currentTime + d); o.stop(ac.currentTime + d); } catch {}
+}
+let lastSpoken = '', lastSpeakT = 0, frVoice = null;
+const loadVoice = () => { frVoice = speechSynthesis.getVoices().find(v => v.lang?.startsWith('fr')) || null; };
+if ('speechSynthesis' in window) { loadVoice(); speechSynthesis.onvoiceschanged = loadVoice; }
+function say(t, urgent = false) {
+  if (BENCH || !$('tVoice').checked || !('speechSynthesis' in window)) return;
+  const now = performance.now();
+  if (!urgent && ((t === lastSpoken && now - lastSpeakT < 6000) || now - lastSpeakT < 2500)) return;
+  if (urgent) speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(t); u.lang = 'fr-FR'; if (frVoice) u.voice = frVoice; u.rate = 1.12;
+  speechSynthesis.speak(u); lastSpoken = t; lastSpeakT = now;
+}
+let cueT = 0;
+function cue(text, kind = 'info', ms = 1800, pl = null) {
+  const el = $('cue');
+  el.innerHTML = (st.duel && pl ? `<i style="background:${COL[pl.i]}"></i>` : '') + esc(text);
+  el.className = 'cue on ' + kind; cueT = performance.now() + ms;
+}
+function cueTick(now) { if (cueT && now > cueT) { $('cue').classList.remove('on'); cueT = 0; } }
+function coach(pl, msg, kind = 'bad') { cue(msg, kind, 1800, pl); say(st.duel ? `${PNAME[pl.i]} : ${msg}` : msg); }
+
+/* ============ modèle ============ */
+const detector = new Detector();
+let modelKind = '', ready = false, slowSecs = 0;
+const isMobile = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+const autoKind = () => (!isMobile && (navigator.hardwareConcurrency || 4) >= 8) ? 'full' : 'lite';
+async function loadModel(kind) {
+  ready = false; $('startBtn').disabled = true;
+  $('loadMsg').textContent = 'Chargement du modèle…';
+  try {
+    await detector.init(kind, st.duel ? 2 : 1, Q.get('where') || 'auto');
+    modelKind = kind; ready = true; slowSecs = 0;
+    $('loadMsg').textContent = `Modèle prêt (${kind}).`;
+    updateButtons();
+  } catch (e) {
+    console.error(e);
+    $('loadMsg').textContent = 'Impossible de charger le modèle. Vérifie ta connexion puis recharge la page.';
+  }
+}
+const wantedKind = () => { const v = $('setModel').value; return v === 'auto' ? autoKind() : v; };
+function adaptModel() {
+  if ($('setModel').value !== 'auto' || !ready || modelKind === 'lite' || st.phase === 'idle') { slowSecs = 0; return; }
+  if (fps > 0 && fps < 13) slowSecs++; else slowSecs = 0;
+  if (slowSecs >= 4) { const next = modelKind === 'heavy' ? 'full' : 'lite'; cue('Modèle allégé pour garder la fluidité', 'info'); loadModel(next); }
+}
+
+/* ============ source vidéo ============ */
+async function startCamera() {
+  try {
+    stopSource();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: $('setFacing').value }, width: { ideal: 960 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    video.srcObject = stream; video.loop = false;
+    $('tMirror').checked = $('setFacing').value === 'user';
+    await video.play(); onSourceReady();
+    const cams = (await navigator.mediaDevices.enumerateDevices().catch(() => [])).filter(d => d.kind === 'videoinput');
+    $('flipBtn').hidden = cams.length < 2;
+  } catch (e) {
+    $('loadMsg').textContent = (location.protocol === 'https:' || location.hostname === 'localhost') ? 'Accès à la caméra refusé. Autorise-le dans le navigateur puis réessaie.' : 'La caméra exige une page en HTTPS.';
+  }
+}
+function startFile(src) {
+  stopSource(); $('flipBtn').hidden = true;
+  video.src = typeof src === 'string' ? src : URL.createObjectURL(src); video.loop = !BENCH; $('tMirror').checked = false;
+  return video.play().then(onSourceReady);
+}
+function stopSource() {
+  video.srcObject?.getTracks().forEach(t => t.stop()); video.srcObject = null;
+  if (video.src) { if (video.src.startsWith('blob:')) URL.revokeObjectURL(video.src); video.removeAttribute('src'); }
+}
+function onSourceReady() { $('startOv').hidden = true; applyMirror(); resize(); players.forEach(p => p.sm = null); updateButtons(); schedule(); }
+const applyMirror = () => video.classList.toggle('mirror', $('tMirror').checked);
+
+/* ============ boucle de détection ============ */
+let fps = 0, lastRes = 0, lastNow = 0, lastVT = -1, scheduled = false;
+function schedule() {
+  if (scheduled || BENCH) return; scheduled = true;
+  const f = () => { scheduled = false; frame(); };
+  if ('requestVideoFrameCallback' in video && !video.paused) video.requestVideoFrameCallback(f); else requestAnimationFrame(f);
+}
+function frame() {
+  if (document.hidden || (!video.srcObject && !video.src)) return;
+  if (ready && video.readyState >= 2 && video.currentTime !== lastVT) {
+    lastVT = video.currentTime;
+    detector.push(video, performance.now(), r => onResult(r, performance.now()));
+  }
+  cueTick(performance.now()); schedule();
+}
+setInterval(() => { adaptModel(); }, 1000);
+
+function onResult(r, now) {
+  if (lastRes) fps = fps * .85 + (1000 / Math.max(1, now - lastRes)) * .15;
+  lastRes = now;
+  const dt = lastNow ? Math.min(.25, (now - lastNow) / 1000) : 0; lastNow = now;
+  const found = (r.landmarks || []).map((n, k) => ({ n, w: r.worldLandmarks[k] }));
+  assign(found, now);
+  for (const pl of active()) {
+    if (pl.raw) { smooth(pl, pl.raw.w, pl.raw.n); pl.lastSeen = now; analyse(pl, now, dt); }
+    else if (now - pl.lastSeen > 400) { pl.sm = null; pl.hl = new Set(); pl.labels = []; }
+  }
+  if (st.phase === 'placing') placingTick(now);
+  renderHUD(); draw();
+  $('perf').textContent = `${fps.toFixed(0)} img/s · ${detector.ms.toFixed(0)} ms · ${modelKind}/${detector.delegate} · ${detector.where === 'worker' ? 'worker' : 'principal'}`;
+}
+function hipX(n) { const x = (n[23].x + n[24].x) / 2; return $('tMirror').checked ? 1 - x : x; }
+function assign(found) {
+  players.forEach(p => p.raw = null);
+  if (!st.duel) { players[0].raw = found[0] || null; return; }
+  const sorted = found.slice(0, 2).sort((a, b) => hipX(a.n) - hipX(b.n));
+  if (sorted.length === 2) { players[0].raw = sorted[0]; players[1].raw = sorted[1]; return; }
+  if (sorted.length === 1) {
+    const x = hipX(sorted[0].n);
+    const d = players.map(p => p.sm ? Math.abs(hipX(p.sm.n) - x) : (p.i === 0 ? x : 1 - x));
+    players[d[0] <= d[1] ? 0 : 1].raw = sorted[0];
+  }
+}
+/* lissage adaptatif : stable à l'arrêt, réactif quand ça bouge vite */
+function smooth(pl, w, n) {
+  if (!pl.sm) { pl.sm = { w: w.map(p => ({ ...p })), n: n.map(p => ({ ...p })) }; return; }
+  const k = (a, b) => { for (let i = 0; i < a.length; i++) { const d = Math.hypot(b[i].x - a[i].x, b[i].y - a[i].y); const al = clamp(.4 + d * 18, .4, .92);
+    a[i].x += (b[i].x - a[i].x) * al; a[i].y += (b[i].y - a[i].y) * al; a[i].z += (b[i].z - a[i].z) * al; a[i].visibility = b[i].visibility; } };
+  k(pl.sm.n, n); k(pl.sm.w, w);
+}
+
+/* ============ calibration personnelle ============ */
+function thresholds(pl, ex) {
+  const cal = pl.cal[st.ex];
+  if (cal?.done) return cal;
+  if ($('tCalib').checked && ex.calTol) { const dir = Math.sign(ex.peak - ex.rest); return { rest: ex.rest, peak: ex.peak - dir * ex.calTol, easing: true }; }
+  return { rest: ex.rest, peak: ex.peak };
+}
+function addCalSample(pl, ex, vRest, vPeak) {
+  if (!$('tCalib').checked || !ex.calTol || vRest == null || vPeak == null) return;
+  const cal = pl.cal[st.ex] ??= { samples: [] };
+  if (cal.done) return;
+  const dir = Math.sign(ex.peak - ex.rest), range = (vPeak - vRest) * dir;
+  if (range < .5 * Math.abs(ex.peak - ex.rest)) return;
+  cal.samples.push({ r: vRest, k: vPeak });
+  if (cal.samples.length < 2) return;
+  const r = median(cal.samples.map(s => s.r)), k = median(cal.samples.map(s => s.k)), rg = Math.abs(k - r);
+  const uPeak = clamp(dir * (k - dir * .15 * rg), dir * ex.peak - ex.calTol, dir * ex.peak + 5);
+  const uRest = clamp(dir * (r + dir * .05 * rg), dir * ex.rest - 25, dir * ex.rest + 25);
+  Object.assign(cal, { rest: dir * uRest, peak: dir * uPeak, done: true, obsR: r, obsK: k });
+  cue(st.duel ? `${PNAME[pl.i]} : calibré` : 'Calibré pour toi ✓', 'ok', 1400, pl);
+  renderCalInfo();
+}
+function renderCalInfo() {
+  const ex = exDef(), parts = [];
+  for (const pl of active()) {
+    const c = pl.cal[st.ex];
+    if (c?.done) parts.push(`${st.duel ? PNAME[pl.i] + ' : ' : ''}amplitude ${Math.round(c.obsR)}° → ${Math.round(c.obsK)}°, seuil ${Math.round(c.peak)}° (standard ${ex.peak}°)`);
+  }
+  $('calInfo').textContent = parts.length ? 'Calibration · ' + parts.join(' · ') : ($('tCalib').checked && ex.calTol && !ex.mode?.match(/hold|match|seq/) ? 'Calibration : les 2 premières répétitions servent à mesurer ton amplitude.' : '');
+}
+
+/* ============ analyse ============ */
+function analyse(pl, now, dt) {
+  const ex = exDef(), c = makeCtx(pl, ex), run = counting();
+  pl.hl = new Set(); pl.labels = []; pl.match = null; pl.ctx = c;
+  if (c.visible < .45) { if (run) cue(st.duel ? `${PNAME[pl.i]} : je ne te vois pas entièrement` : 'Recule : je ne vois pas les articulations clés', 'info', 900, pl); return; }
+  // vérification de l'angle de caméra
+  if (run && (ex.view === 'side' || ex.view === 'front')) {
+    const wrong = (ex.view === 'side' && c.view === 'front') || (ex.view === 'front' && c.view === 'side');
+    pl.viewBad = wrong ? pl.viewBad + dt : 0;
+    if (pl.viewBad > 1.5) { cue(ex.view === 'side' ? 'Tourne-toi de profil par rapport à la caméra' : 'Mets-toi face à la caméra', 'info', 1500, pl); say(ex.view === 'side' ? 'Tourne-toi de profil' : 'Mets-toi face à la caméra'); pl.viewBad = 0; }
+  }
+  const mode = ex.mode || 'reps';
+  if (mode === 'match') return analyseMatch(pl, c, now, dt, run);
+  if (mode === 'hold') return analyseHold(pl, c, ex, dt, run);
+  if (mode === 'seq') return analyseSeq(pl, c, ex, now, run);
+  const gate = ex.gate?.(c);
+  if (gate) { pl.p = 0; if (run) cue(gate, 'info', 900, pl); return; }
+  if (mode === 'alt') return analyseAlt(pl, c, ex, now, run);
+  analyseReps(pl, c, ex, now, run);
+}
+const TRI = { 25: [23, 25, 27], 26: [24, 26, 28], 23: [11, 23, 25], 24: [12, 24, 26], 11: [23, 11, 15], 12: [24, 12, 16] };
+function addLabels(pl, c, ex) {
+  if (!$('tAngles').checked) return;
+  if (ex.labels) ex.labels.forEach(i => { if (TRI[i] && c.vis(i) > .5) pl.labels.push([i, c.A(...TRI[i])]); });
+  else if (ex.label) { const S = SIDE[c.best], j = ex.label(S); pl.labels.push([j, ex.mode === 'hold' ? ex.value(c) : ex.metric(c)]); }
+}
+function runChecks(pl, c, ex, p, run, R) {
+  for (const ch of ex.checks || []) {
+    if (p < (ch.from ?? 0)) { pl.bad[ch.id] = 0; continue; }
+    if (ch.bad(c)) {
+      pl.bad[ch.id] = (pl.bad[ch.id] || 0) + 1;
+      if (pl.bad[ch.id] >= 4) { ch.hl.forEach(i => pl.hl.add(i)); if (run) { R?.faults.add(ch.id); coach(pl, ch.msg); } }
+    } else pl.bad[ch.id] = 0;
+  }
+}
+function snap(pl) { const n = pl.sm.n, a = new Float32Array(66); for (let i = 0; i < 33; i++) { a[2 * i] = n[i].x; a[2 * i + 1] = n[i].y; } return { a, bad: [...pl.hl] }; }
+
+function stepMachine(pl, R, v, th, ex, c, now, run) {
+  const dir = Math.sign(ex.peak - ex.rest);
+  const p = (v - th.rest) / (th.peak - th.rest); R.p = p;
+  if (!run) return;
+  if (R.phase === 'rest') {
+    if (p < .12) { R.tLeave = now; if (R.restExt == null || dir * v < dir * R.restExt) R.restExt = v; }
+    if (p > .3) Object.assign(R, { phase: 'move', t0: R.tLeave || now, max: p, tPeak: 0, hold: 0, lastT: now, faults: new Set(), frames: [], vRest: R.restExt ?? th.rest, vPeak: v, full: false });
+  } else {
+    R.max = Math.max(R.max, p);
+    if (dir * v > dir * R.vPeak) R.vPeak = v;
+    if (ex.fullCheck && p >= .7 && ex.fullCheck(c)) R.full = true;
+    if (p >= .9) { R.tPeak ||= now; R.hold += (now - R.lastT) / 1000; }
+    R.lastT = now;
+    if (R.frames.length < 240) R.frames.push(snap(pl));
+    if (p < .12) finishRep(pl, R, ex, now);
+    else if (now - R.t0 > 10000) { R.phase = 'rest'; R.restExt = null; }
+  }
+}
+function finishRep(pl, R, ex, now) {
+  const dur = (now - R.t0) / 1000;
+  R.phase = 'rest'; R.tLeave = now; const vRest = R.vRest, vPeak = R.vPeak; R.restExt = null;
+  if (R.max >= .6) addCalSample(pl, ex, vRest, vPeak);
+  const reached = R.max >= .9 && (!ex.fullCheck || R.full);
+  if (!reached) {
+    pl.S.partial++; pl.S.list.push('p');
+    pl.replays.push({ frames: R.frames, faults: ['partial'], partial: true, ex: st.ex, dur });
+    coach(pl, ex.partial); beep(300, .15); renderStats(); return;
+  }
+  if (dur < ex.minDur) R.faults.add('tempo');
+  if (ex.minHold && R.hold < ex.minHold) R.faults.add('hold');
+  countRep(pl, R.faults, dur, R.frames);
+  if (R.faults.has('tempo')) coach(pl, 'Ralentis : contrôle le mouvement');
+  else if (R.faults.has('hold')) coach(pl, 'Marque une pause en haut');
+}
+function countRep(pl, faults, dur, frames) {
+  const S = pl.S, clean = faults.size === 0;
+  S.reps++; if (clean) S.good++; if (dur) S.durs.push(dur);
+  faults.forEach(f => S.faults[f] = (S.faults[f] || 0) + 1);
+  S.list.push(clean ? 'g' : 'f');
+  pl.replays.push({ frames, faults: [...faults], partial: false, ex: st.ex, dur });
+  if (pl.replays.length > 40) pl.replays.shift();
+  flash(clean);
+  if (clean && !st.duel) cue('Propre ✓', 'ok', 600);
+  beep(clean ? 880 : 520);
+  if (!st.duel) say(String(st.block?.kind === 'reps' ? pl.blockReps : S.reps), true);
+  if (DEBUG) dbg.reps.push({ t: dur, clean, faults: [...faults] });
+  renderStats(); checkBlock(pl);
+}
+function analyseReps(pl, c, ex, now, run) {
+  const th = thresholds(pl, ex), v = ex.metric(c);
+  stepMachine(pl, pl.rep, v, th, ex, c, now, run);
+  pl.p = pl.rep.p;
+  runChecks(pl, c, ex, pl.rep.phase === 'rest' ? Math.min(pl.p, .2) : pl.p, run, pl.rep);
+  addLabels(pl, c, ex);
+  if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), +v.toFixed(1), +pl.p.toFixed(2), pl.rep.phase === 'move' ? 1 : 0]);
+}
+function analyseAlt(pl, c, ex, now, run) {
+  const th = thresholds(pl, ex), vals = ex.metricLR(c), ids = [SIDE.l.k, SIDE.r.k];
+  vals.forEach((v, k) => { if (c.vis(ids[k]) > .4) stepMachine(pl, pl.alt[k], v, th, ex, c, now, run); });
+  pl.p = Math.max(pl.alt[0].p, pl.alt[1].p);
+  const R = pl.alt[0].phase === 'move' ? pl.alt[0] : pl.alt[1];
+  runChecks(pl, c, ex, 1, run, R);
+  if ($('tAngles').checked) ex.labels.forEach((j, k) => pl.labels.push([j, vals[k]]));
+  if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), +vals[0].toFixed(1), +vals[1].toFixed(1)]);
+}
+function analyseSeq(pl, c, ex, now, run) {
+  const Qs = pl.seq, stg = ex.stages;
+  pl.p = Qs.s / stg.length;
+  if (!run) return;
+  if (Qs.s > 0 && Qs.frames.length < 300) Qs.frames.push(snap(pl));
+  if (Qs.s === 0) { if (stg[0].test(c)) { Qs.s = 1; } return; }
+  if (Qs.s === 1) { if (stg[0].test(c)) { Qs.upT = now; Qs.frames = []; } if (stg[1].test(c)) { Qs.s = 2; Qs.t0 = Qs.upT || now; Qs.jump = false; Qs.faults = new Set(); } return; }
+  if (Qs.s === 2) { if (stg[2].test(c)) { Qs.s = 3; Qs.standT = now; } return; }
+  if (Qs.s === 3) {
+    const jumped = ex.extra.test(c);
+    if (jumped || now - Qs.standT > 1100 || stg[1].test(c)) {
+      if (!jumped) { Qs.faults.add(ex.extra.id); coach(pl, ex.extra.msg); }
+      const dur = (now - Qs.t0) / 1000;
+      if (dur < ex.minDur) Qs.faults.add('tempo');
+      countRep(pl, Qs.faults, dur, Qs.frames);
+      Qs.s = stg[1].test(c) ? 2 : 1; Qs.t0 = now; Qs.upT = now; Qs.frames = []; Qs.faults = new Set();
+    }
+  }
+}
+function analyseHold(pl, c, ex, dt, run) {
+  const target = st.block?.kind === 'hold' ? st.block.target : settings().hold;
+  pl.p = clamp(pl.blockHold / target, 0, 1);
+  if (!ex.inPos(c)) { if (run) cue(ex.gateMsg, 'info', 900, pl); return; }
+  addLabels(pl, c, ex);
+  runChecks(pl, c, ex, 1, run, null);
+  if (!run) return;
+  pl.S.hold += dt; if (pl.hl.size === 0) pl.S.clean += dt;
+  const sec = Math.floor(pl.blockHold);
+  if (!st.duel && sec !== Math.floor(pl.blockHold - dt) && sec > 0 && sec % 10 === 0) say(sec + ' secondes', true);
+  checkBlock(pl);
+}
+function poseVector(w) { return MATCH_ANGLES.map(([a, b, c]) => ang(w[a], w[b], w[c])); }
+function analyseMatch(pl, c, now, dt, run) {
+  if (!poses.length) { pl.p = 0; if (run) cue('Capture d’abord une pose de référence', 'info', 1200); return; }
+  const ref = poses[pl.poseIdx % poses.length], cur = poseVector(c.w);
+  let sc = 0;
+  cur.forEach((v, i) => { const d = Math.abs(v - ref.v[i]); sc += clamp(1 - d / 45, 0, 1); if (d > 25) pl.hl.add(MATCH_HL[i]); });
+  sc /= cur.length; pl.p = sc; pl.match = { sc, ref };
+  if (!run) return;
+  if (sc >= .85) {
+    pl.poseHold += dt;
+    if (pl.poseHold >= .8) { pl.poseHold = 0; beep(990); pl.poseIdx++;
+      if (pl.poseIdx >= poses.length) { pl.poseIdx = 0; countRep(pl, new Set(), 0, []); }
+      renderThumbs(); }
+  } else pl.poseHold = Math.max(0, pl.poseHold - dt);
+}
+
+/* ============ blocs : séries, défi, circuits ============ */
+function blockFor(stepOrNull) {
+  const ex = exDef(), s = settings();
+  if (st.mode === 'challenge') return { kind: 'time', secs: 60, label: 'Défi 60 s' };
+  if (st.mode === 'circuit') {
+    const step = stepOrNull;
+    if (step.secs) return ex.mode === 'hold' ? { kind: 'hold', target: step.secs } : { kind: 'time', secs: step.secs };
+    return { kind: 'reps', target: step.reps };
+  }
+  if (ex.mode === 'hold') return { kind: 'hold', target: s.hold };
+  return { kind: 'reps', target: s.reps };
+}
+function beginBlock() {
+  const step = st.mode === 'circuit' ? st.circuit.steps[st.stepIdx] : null;
+  st.block = blockFor(step);
+  active().forEach(p => { p.mark(); p.resetRep(); });
+  if (st.block.kind === 'time') { st.block.end = performance.now() + st.block.secs * 1000; }
+  st.phase = 'run'; st.paused = false; renderHUD(); updateButtons();
+}
+function checkBlock(pl) {
+  const b = st.block; if (!b || st.phase !== 'run') return;
+  if (b.kind === 'reps' && pl.blockReps >= b.target) endBlock(pl);
+  if (b.kind === 'hold' && pl.blockHold >= b.target) endBlock(pl);
+}
+setInterval(() => {
+  const b = st.block;
+  if (st.phase === 'run' && !st.paused && b?.kind === 'time') {
+    const left = Math.ceil((b.end - performance.now()) / 1000);
+    $('timer').hidden = false; $('timer').textContent = Math.max(0, left) + ' s';
+    if (left <= 3 && left > 0 && left !== b.lastBeep) { b.lastBeep = left; beep(700, .06); }
+    if (left <= 0) endBlock(null);
+  } else if (st.phase !== 'rest') $('timer').hidden = true;
+}, 200);
+let restTimer = null;
+function endBlock(winner) {
+  const b = st.block; st.phase = 'between';
+  beep(1200, .25);
+  if (st.mode === 'circuit') {
+    const step = st.circuit.steps[st.stepIdx];
+    active().forEach(p => p.steps.push({ ex: step.ex, reps: p.blockReps, good: p.blockGood, hold: Math.round(p.blockHold), goal: step.reps ? step.reps + ' reps' : step.secs + ' s' }));
+    if (st.stepIdx < st.circuit.steps.length - 1) {
+      st.stepIdx++; const next = st.circuit.steps[st.stepIdx];
+      return restThen(st.circuit.rest, `Suivant : ${EX[next.ex].name} · ${next.reps ? next.reps + ' répétitions' : next.secs + ' s'}`, EX[next.ex].hint, () => { selectEx(next.ex, true); beginBlock(); }, next);
+    }
+    return finishSession(null);
+  }
+  if (st.mode === 'free' && !st.duel && st.set < settings().sets) {
+    st.set++;
+    say(`Série ${st.set - 1} terminée. Repos.`, true);
+    return restThen(settings().rest, `Série suivante : ${st.set} / ${settings().sets}`, '', beginBlock);
+  }
+  finishSession(winner);
+}
+function restThen(secs, txt, hint, then, nextStep) {
+  if (nextStep) say(`${txt.replace('·', ',')}. ${EX[nextStep.ex].hint}`, true);
+  if (secs <= 0) { then(); return; }
+  st.phase = 'rest'; let left = secs;
+  $('restLbl').textContent = 'Récupération'; $('restNum').textContent = left; $('restTxt').innerHTML = esc(txt) + (hint ? `<br><span class="small">${esc(hint)}</span>` : ''); $('restOv').hidden = false;
+  clearInterval(restTimer);
+  const done = () => { clearInterval(restTimer); $('restOv').hidden = true; beep(1100, .2); say('C’est parti', true); then(); };
+  $('skipRest').onclick = done;
+  restTimer = setInterval(() => { left--; $('restNum').textContent = left; if (left <= 3 && left > 0) beep(660, .08); if (left <= 0) done(); }, 1000);
+}
+
+/* ============ démarrage, placement, fin ============ */
+function canRun() { const ex = exDef(); if (st.duel && ex.mode === 'match') return 'Le mode Imiter se fait seul'; if (st.mode === 'challenge' && ex.mode && ex.mode !== 'alt' && ex.mode !== 'seq') return 'Le défi se fait sur un exercice à répétitions'; return null; }
+function start() {
+  if (st.phase === 'run') {
+    st.paused = !st.paused; const b = st.block;
+    if (b?.kind === 'time') { if (st.paused) b.left = b.end - performance.now(); else b.end = performance.now() + b.left; }
+    cue(st.paused ? 'Pause' : 'Reprise', 'info', 900); updateButtons(); return;
+  }
+  if (st.phase !== 'idle' && st.phase !== 'done') return;
+  const err = canRun(); if (err) { cue(err, 'info'); return; }
+  try { if ($('tVoice').checked) speechSynthesis.speak(new SpeechSynthesisUtterance('')); } catch {}
+  ac ??= new AudioContext();
+  players.forEach(p => p.resetSession()); st.set = 1; st.stepIdx = 0;
+  if (st.mode === 'circuit') { if (!st.circuit) { cue('Choisis un circuit', 'info'); return; } selectEx(st.circuit.steps[0].ex, true); }
+  renderStats(); renderCalInfo();
+  st.sessionStart = Date.now(); keepAwake();
+  if ($('tGuide').checked) { st.phase = 'placing'; st.placeOkT = 0; $('place').hidden = false; say(exDef().hint); }
+  else countdown();
+  updateButtons();
+}
+function placementOf(pl) {
+  const ex = exDef();
+  if (!pl.sm) return { ok: false, msg: st.duel ? `${PNAME[pl.i]} : entre dans ta moitié de l’image` : 'Place-toi devant la caméra' };
+  const n = pl.sm.n, ids = ex.full ? [0, 11, 12, 23, 24, 25, 26, 27, 28] : [0, 11, 12, 13, 14, 15, 16, 23, 24];
+  const vis = ids.filter(i => (n[i].visibility ?? 1) > .5);
+  const name = st.duel ? PNAME[pl.i] + ' : ' : '';
+  if (vis.length < ids.length - 1) return { ok: false, msg: name + (ex.full ? 'recule, je dois voir tout ton corps' : 'recule, je dois voir ta tête, tes bras et ton bassin') };
+  let x0 = 1, x1 = 0, y0 = 1, y1 = 0; vis.forEach(i => { x0 = Math.min(x0, n[i].x); x1 = Math.max(x1, n[i].x); y0 = Math.min(y0, n[i].y); y1 = Math.max(y1, n[i].y); });
+  if (y0 < .02 || y1 > .98) return { ok: false, msg: name + 'recule un peu' };
+  if (x0 < .02 || x1 > .98) return { ok: false, msg: name + 'décale-toi vers le centre' };
+  if (Math.max(y1 - y0, x1 - x0) < .3) return { ok: false, msg: name + 'approche-toi un peu' };
+  const c = pl.ctx;
+  if (c && ex.view === 'side' && c.view === 'front' && !c.horizontal()) return { ok: false, msg: name + 'tourne-toi de profil' };
+  if (c && ex.view === 'front' && c.view === 'side') return { ok: false, msg: name + 'mets-toi face à la caméra' };
+  return { ok: true, msg: name + 'parfait, ne bouge plus' };
+}
+let placeSaid = 0;
+function placingTick(now) {
+  const res = active().map(placementOf), ok = res.every(r => r.ok);
+  const bad = res.find(r => !r.ok);
+  $('place').className = 'place' + (ok ? ' ok' : '');
+  const msg = ok ? 'Parfait, ne bouge plus' : bad.msg.charAt(0).toUpperCase() + bad.msg.slice(1);
+  if ($('placeMsg').textContent !== msg) $('placeMsg').textContent = msg;
+  $('placeHint').textContent = exDef().hint;
+  if (!ok && now - placeSaid > 5000) { say(bad.msg); placeSaid = now; }
+  if (ok) { st.placeOkT ||= now; if (now - st.placeOkT > 900) { $('place').hidden = true; countdown(); } } else st.placeOkT = 0;
+}
+function countdown() {
+  st.phase = 'countdown'; $('place').hidden = true;
+  let n = 3; $('cdNum').textContent = n; $('cdTxt').textContent = st.mode === 'challenge' ? 'Un maximum de répétitions propres en 60 secondes' : exDef().hint; $('cdOv').hidden = false; beep(600);
+  const t = setInterval(() => { n--; if (n <= 0) { clearInterval(t); $('cdOv').hidden = true; beep(1100, .2); beginBlock(); } else { $('cdNum').textContent = n; beep(600); } }, 1000);
+}
+function stopAll() {
+  clearInterval(restTimer); $('restOv').hidden = true; $('cdOv').hidden = true; $('place').hidden = true; $('timer').hidden = true;
+  st.phase = 'idle'; st.paused = false; st.block = null; releaseAwake(); updateButtons(); renderHUD();
+}
+function finishSession(winner) {
+  const ex = exDef(), wasMode = st.mode, duel = st.duel;
+  if (st.mode === 'circuit' && st.phase === 'run') active().forEach(p => { const step = st.circuit.steps[st.stepIdx]; p.steps.push({ ex: step.ex, reps: p.blockReps, good: p.blockGood, hold: Math.round(p.blockHold), goal: step.reps ? step.reps + ' reps' : step.secs + ' s', cut: true }); });
+  stopAll(); st.phase = 'done'; updateButtons(); beep(1300, .35);
+  const P = active();
+  // historique
+  const h = store.get('history', []);
+  P.forEach(p => { if (p.S.reps || p.S.hold > 3) h.unshift({ d: Date.now(), ex: wasMode === 'circuit' ? 'circuit:' + st.circuit.id : st.ex, reps: p.S.reps, good: p.S.good, partial: p.S.partial, hold: Math.round(p.S.hold), dur: Math.round((Date.now() - st.sessionStart) / 1000), mode: wasMode, duel, who: duel ? PNAME[p.i] : '' }); });
+  store.set('history', h.slice(0, 300)); renderHist();
+  // gagnant du duel
+  if (duel && !winner) { const sc = P.map(p => wasMode === 'challenge' ? p.S.good : (ex.mode === 'hold' ? p.S.hold : p.S.reps)); winner = sc[0] === sc[1] ? null : P[sc[0] > sc[1] ? 0 : 1]; }
+  let html = '';
+  if (duel) {
+    html += `<h3>${winner ? `Victoire de ${PNAME[winner.i].toLowerCase() === 'gauche' ? 'la gauche' : 'la droite'}` : 'Égalité'}</h3>`;
+    html += `<div class="two">${P.map(p => `<div style="box-shadow:inset 0 0 0 2px ${COL[p.i]}"><span>${PNAME[p.i]}</span><b>${ex.mode === 'hold' && wasMode !== 'circuit' ? Math.round(p.S.hold) + ' s' : (wasMode === 'challenge' ? p.S.good : p.S.reps)}</b><span class="small">${wasMode === 'challenge' ? 'reps propres' : `${p.S.good} propres / ${p.S.reps}`}</span></div>`).join('')}</div>`;
+    say(winner ? `Victoire ${winner.i === 0 ? 'à gauche' : 'à droite'} !` : 'Égalité !', true);
+  } else {
+    const p = P[0], S = p.S, form = S.reps ? Math.round(S.good / S.reps * 100) : 0;
+    html += `<h3>${wasMode === 'challenge' ? 'Défi terminé' : wasMode === 'circuit' ? 'Circuit terminé' : 'Séance terminée'}</h3>`;
+    html += ex.mode === 'hold' && wasMode !== 'circuit' ? `<p>${Math.round(S.hold)} s de tenue, dont ${Math.round(S.clean)} s avec une posture propre.</p>` : `<p><b>${S.reps}</b> répétitions, <b>${S.good}</b> propres (${form} %), ${S.partial} partielles.</p>`;
+    say(wasMode === 'challenge' ? `Temps écoulé. ${S.good} répétitions propres.` : 'Séance terminée. Bravo.', true);
+  }
+  if (wasMode === 'circuit') html += `<table><tr><td class="small">Étape</td><td class="small">propres / total</td></tr>${P[0].steps.map((s, k) => `<tr><td>${k + 1}. ${esc(EX[s.ex].name)}</td><td>${P.map(p => { const x = p.steps[k]; return EX[x.ex].mode === 'hold' ? `${x.hold} s` : `${x.good}/${x.reps}`; }).join(' · ')}</td></tr>`).join('')}</table>`;
+  const ft = faultText(P[0]); if (!duel && ft) html += `<p class="small">${esc(ft)}</p>`;
+  const rp = pickReplay(P[0]);
+  if (rp) html += `<canvas class="replay" id="replayCv" width="640" height="480"></canvas><p class="small" id="replayTxt">${esc(rp.caption)}</p>`;
+  if (wasMode === 'challenge') html += P.map(p => `<label class="f" style="margin:10px 0">Prénom ${duel ? `(${PNAME[p.i].toLowerCase()})` : 'pour le classement'}<input id="name${p.i}" maxlength="20" autocomplete="off" value="${esc(store.get('name' + p.i, ''))}"></label>`).join('') + `<div class="grid2"><button class="btn pri" id="saveScore">Enregistrer</button><button class="btn" data-close>Fermer</button></div>`;
+  else html += `<div class="grid2" style="margin-top:12px"><button class="btn pri" data-close>OK</button><button class="btn" id="again">Recommencer</button></div>`;
+  openModal(html);
+  if (rp) playReplay($('replayCv'), rp);
+  if (wasMode === 'challenge') $('saveScore').onclick = () => {
+    const b = store.get('board', []);
+    P.forEach(p => { const nm = $('name' + p.i).value.trim() || 'Anonyme'; store.set('name' + p.i, nm); b.push({ n: nm, ex: st.ex, s: p.S.good, r: p.S.reps, d: Date.now() }); });
+    store.set('board', b); renderBoard(); closeModal();
+  };
+  else $('again').onclick = () => { closeModal(); st.phase = 'idle'; start(); };
+}
+function faultText(pl) { const e = Object.entries(pl.S.faults).sort((a, b) => b[1] - a[1]); return e.length ? 'À travailler : ' + e.map(([k, v]) => `${FAULT_LABEL[k] || k} ×${v}`).join(', ') : ''; }
+
+/* ============ replay de la pire (ou meilleure) répétition ============ */
+function pickReplay(pl) {
+  const reps = pl.replays.filter(r => r.frames.length > 4);
+  if (!reps.length) return null;
+  const score = r => (r.partial ? 3 : 0) + r.faults.length;
+  const worst = reps.reduce((a, b) => score(b) >= score(a) ? b : a);
+  if (score(worst) > 0) return { ...worst, caption: `Ta répétition la moins propre (${EX[worst.ex].name}) : ${worst.faults.map(f => FAULT_LABEL[f] || f).join(', ')}. Rejouée au ralenti.` };
+  const best = reps[reps.length - 1];
+  return { ...best, caption: `Toutes tes répétitions sont propres. Voici la dernière (${EX[best.ex].name}), au ralenti.` };
+}
+let replayRAF = 0;
+function playReplay(canvas, rp) {
+  cancelAnimationFrame(replayRAF);
+  const x = canvas.getContext('2d'), W = canvas.width, H = canvas.height, fr = rp.frames;
+  let mnx = 1, mxx = 0, mny = 1, mxy = 0;
+  fr.forEach(f => JOINTS.forEach(i => { const px = f.a[2 * i], py = f.a[2 * i + 1]; mnx = Math.min(mnx, px); mxx = Math.max(mxx, px); mny = Math.min(mny, py); mxy = Math.max(mxy, py); }));
+  const vw = video.videoWidth || 4, vh = video.videoHeight || 3, sx = (mxx - mnx) * vw, sy = (mxy - mny) * vh;
+  const sc = Math.min(W * .84 / (sx || 1), H * .84 / (sy || 1)), ox = W / 2 - ((mnx + mxx) / 2) * vw * sc, oy = H / 2 - ((mny + mxy) / 2) * vh * sc;
+  const mir = $('tMirror').checked, cx = W / 2;
+  const P = (f, i) => { let X = ox + f.a[2 * i] * vw * sc; if (mir) X = 2 * cx - X; return [X, oy + f.a[2 * i + 1] * vh * sc]; };
+  const t0 = performance.now(), recFps = fr.length / Math.max(.3, rp.dur || fr.length / 20);
+  const tick = () => {
+    if (!canvas.isConnected) return;
+    const k = Math.floor(((performance.now() - t0) / 1000) * recFps * .5) % (fr.length + 15), f = fr[Math.min(k, fr.length - 1)], bad = new Set(f.bad);
+    x.fillStyle = '#0b0d10'; x.fillRect(0, 0, W, H); x.lineCap = 'round';
+    for (const [a, b] of BONES) { x.strokeStyle = bad.has(a) || bad.has(b) ? '#ff4d5e' : '#ffffffd0'; x.lineWidth = 7; const [x1, y1] = P(f, a), [x2, y2] = P(f, b); x.beginPath(); x.moveTo(x1, y1); x.lineTo(x2, y2); x.stroke(); }
+    for (const i of JOINTS) { const [X, Y] = P(f, i); x.fillStyle = bad.has(i) ? '#ff4d5e' : '#ff5c39'; x.beginPath(); x.arc(X, Y, i === 0 ? 10 : 6, 0, 6.283); x.fill(); }
+    x.fillStyle = '#fff8'; x.font = '600 18px Barlow, sans-serif'; x.fillText('Ralenti ×0,5', 16, 30);
+    replayRAF = requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+/* ============ rendu ============ */
+let dpr = 1;
+function resize() { dpr = Math.min(2, devicePixelRatio || 1); cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr; draw(); }
+new ResizeObserver(resize).observe($('stage'));
+function draw() {
+  const W = cv.width, H = cv.height; g.clearRect(0, 0, W, H);
+  const vw = video.videoWidth, vh = video.videoHeight; if (!vw) return;
+  const s = Math.min(W / vw, H / vh), ox = (W - vw * s) / 2, oy = (H - vh * s) / 2, mir = $('tMirror').checked;
+  const P = p => [ox + (mir ? 1 - p.x : p.x) * vw * s, oy + p.y * vh * s];
+  const lw = Math.max(3, 4 * dpr);
+  if (st.phase === 'placing') drawGuide(ox, oy, vw * s, vh * s);
+  for (const pl of active()) {
+    if (!pl.sm) continue;
+    const n = pl.sm.n;
+    if (pl.match && $('tGhost').checked) drawGhost(pl.match.ref.n, n, P, lw);
+    g.lineCap = 'round'; g.lineWidth = lw;
+    for (const [a, b] of BONES) {
+      if ((n[a].visibility ?? 1) < .4 || (n[b].visibility ?? 1) < .4) continue;
+      g.strokeStyle = pl.hl.has(a) || pl.hl.has(b) ? '#ff4d5e' : '#ffffffd0';
+      const [x1, y1] = P(n[a]), [x2, y2] = P(n[b]); g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+    }
+    for (const i of JOINTS) {
+      if ((n[i].visibility ?? 1) < .4) continue;
+      const [x, y] = P(n[i]); g.fillStyle = pl.hl.has(i) ? '#ff4d5e' : (i === 0 ? '#ffffff80' : COL[pl.i]);
+      g.beginPath(); g.arc(x, y, lw * 1.3, 0, 6.283); g.fill();
+    }
+    g.font = `600 ${14 * dpr}px Barlow, sans-serif`; g.textBaseline = 'middle';
+    for (const [i, a] of pl.labels) {
+      if (a == null) continue;
+      const [x, y] = P(n[i]); const t = Math.round(a) + '°', tw = g.measureText(t).width;
+      g.fillStyle = '#000a'; g.beginPath(); g.roundRect(x + 10 * dpr, y - 11 * dpr, tw + 12 * dpr, 22 * dpr, 6 * dpr); g.fill();
+      g.fillStyle = '#fff'; g.fillText(t, x + 16 * dpr, y);
+    }
+  }
+}
+function drawGuide(ox, oy, w, h) {
+  const res = active().map(placementOf);
+  g.setLineDash([14 * dpr, 10 * dpr]); g.lineWidth = 3 * dpr;
+  const zones = st.duel ? [[.04, .48], [.52, .96]] : [[.15, .85]];
+  zones.forEach(([a, b], k) => {
+    g.strokeStyle = res[k]?.ok ? '#3ddc84' : '#ffffffa0';
+    g.beginPath(); g.roundRect(ox + a * w, oy + .04 * h, (b - a) * w, .92 * h, 18 * dpr); g.stroke();
+  });
+  g.setLineDash([]);
+}
+function drawGhost(ref, n, P, lw) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const tor = q => { const sh = mid(q[11], q[12]), hp = mid(q[23], q[24]); return { hp, L: Math.hypot((sh.x - hp.x) * vw, (sh.y - hp.y) * vh) || 1 }; };
+  const A = tor(ref), B = tor(n), k = B.L / A.L;
+  const T = p => ({ x: B.hp.x + (p.x - A.hp.x) * k, y: B.hp.y + (p.y - A.hp.y) * k });
+  g.strokeStyle = '#3ddc8488'; g.lineWidth = lw * 2.2; g.lineCap = 'round';
+  for (const [a, b] of BONES) { const [x1, y1] = P(T(ref[a])), [x2, y2] = P(T(ref[b])); g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); }
+}
+function renderHUD() {
+  const ex = exDef(), b = st.block, duel = st.duel;
+  document.querySelector('.hud').classList.toggle('duel', duel);
+  $('hud1').hidden = !duel; $('gauge1').hidden = !duel;
+  $('gauge0').querySelector('b').style.display = ex.mode ? 'none' : '';
+  for (const pl of active()) {
+    let main, sub = '';
+    if (ex.mode === 'hold') { const tgt = b?.kind === 'hold' ? b.target : settings().hold; main = `${Math.floor(pl.blockHold)}<small>/${tgt} s</small>`; }
+    else if (ex.mode === 'match') { main = `${pl.S.reps}<small> séq.</small>`; sub = poses.length ? `Pose ${pl.poseIdx % poses.length + 1}/${poses.length} · ${Math.round((pl.match?.sc || 0) * 100)} %` : 'Aucune pose capturée'; }
+    else if (b?.kind === 'reps') main = `${pl.blockReps}<small>/${b.target}</small>`;
+    else if (b?.kind === 'time') main = `${pl.blockReps}`;
+    else main = `${pl.S.reps}`;
+    if (!sub) {
+      if (st.mode === 'circuit' && st.circuit && st.phase !== 'idle') sub = `${ex.name} · étape ${st.stepIdx + 1}/${st.circuit.steps.length}`;
+      else if (st.mode === 'free' && !duel && st.phase !== 'idle') sub = `Série ${st.set}/${settings().sets}${st.paused ? ' · pause' : ''}`;
+      else if (duel && b?.kind === 'reps') sub = `${pl.blockGood} propres`;
+      else if (st.phase === 'idle') sub = ex.name;
+    }
+    $('count' + pl.i).innerHTML = main; $('sub' + pl.i).textContent = sub;
+    $('gauge' + pl.i).querySelector('i').style.height = clamp(pl.p, 0, 1.05) * 100 + '%';
+  }
+}
+function renderStats() {
+  const S = players[0].S;
+  $('sGood').textContent = S.good;
+  $('sForm').textContent = S.reps ? Math.round(S.good / S.reps * 100) + '%' : '–';
+  $('sPart').textContent = S.partial;
+  $('sTempo').textContent = S.durs.length ? (S.durs.reduce((a, b) => a + b, 0) / S.durs.length).toFixed(1) + 's' : '–';
+  $('repBar').innerHTML = S.list.slice(-80).map(t => `<i class="${t === 'g' ? '' : t}"></i>`).join('');
+  const ft = faultText(players[0]); $('faultSum').textContent = ft ? (st.duel ? 'Gauche · ' : '') + ft : '';
+  renderHUD();
+}
+function flash(ok) { const f = $('flash'); f.className = 'flash go' + (ok ? '' : ' badrep'); requestAnimationFrame(() => requestAnimationFrame(() => f.className = 'flash')); }
+function updateButtons() {
+  const has = !!(video.srcObject || video.src);
+  $('startBtn').disabled = !ready || !has;
+  $('startBtn').textContent = st.phase === 'run' ? (st.paused ? 'Reprendre' : 'Pause') : (st.phase === 'placing' || st.phase === 'countdown' || st.phase === 'rest' || st.phase === 'between') ? 'En cours…' : (st.mode === 'challenge' ? 'Lancer le défi' : st.mode === 'circuit' ? 'Lancer le circuit' : 'Démarrer');
+  $('stopBtn').disabled = st.phase === 'idle' || st.phase === 'done';
+  renderHUD();
+}
+
+/* ============ panneau ============ */
+function selectEx(id, keep) {
+  st.ex = id; if (!keep) store.set('ex', id);
+  active().forEach(p => p.resetRep());
+  renderEx(); renderBoard(); renderCalInfo(); renderHUD();
+}
+function renderEx() {
+  const dis = id => (st.duel && EX[id].mode === 'match') || (st.mode === 'challenge' && ['hold', 'match'].includes(EX[id].mode));
+  $('exList').innerHTML = CATEGORIES.map(([cat, ids]) => `<h3 class="cat">${cat}</h3><div class="ex">${ids.map(id => `<button aria-pressed="${id === st.ex}" data-ex="${id}" ${dis(id) ? 'disabled' : ''}><svg viewBox="0 0 24 24">${ICON[id]}</svg>${EX[id].name}</button>`).join('')}</div>`).join('');
+  $('exHint').textContent = EX[st.ex].hint;
+  $('poseBox').hidden = st.ex !== 'pose';
+  renderThumbs();
+}
+function renderCircuits() {
+  $('circList').innerHTML = CIRCUITS.map(c => `<button data-circ="${c.id}" aria-pressed="${st.circuit?.id === c.id}"><b>${esc(c.name)}</b><span>${c.dur} · ${c.steps.length} étapes · repos ${c.rest} s</span><div class="steps">${c.steps.map(s => `<em>${esc(EX[s.ex].name)} ${s.reps ? '×' + s.reps : s.secs + ' s'}</em>`).join('')}</div></button>`).join('');
+}
+function setMode(m) {
+  if (st.phase !== 'idle' && st.phase !== 'done') stopAll();
+  if (st.mode === 'circuit' && m !== 'circuit') { const own = store.get('ex', 'squat'); st.ex = EX[own] ? own : 'squat'; }
+  st.mode = m;
+  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.mode === m));
+  $('exSec').hidden = m === 'circuit'; $('circSec').hidden = m !== 'circuit';
+  if (m === 'challenge' && ['hold', 'match'].includes(EX[st.ex].mode)) selectEx('squat');
+  if (m === 'circuit' && !st.circuit) st.circuit = CIRCUITS[0];
+  renderEx(); renderCircuits(); updateButtons();
+}
+function renderThumbs() {
+  $('poseThumbs').innerHTML = poses.map((_, i) => `<canvas width="108" height="108" class="${i === players[0].poseIdx % poses.length ? 'cur' : ''}"></canvas>`).join('');
+  [...$('poseThumbs').children].forEach((cvs, i) => {
+    const x = cvs.getContext('2d'), pts = poses[i].n; let mnx = 1, mxx = 0, mny = 1, mxy = 0;
+    pts.forEach(p => { mnx = Math.min(mnx, p.x); mxx = Math.max(mxx, p.x); mny = Math.min(mny, p.y); mxy = Math.max(mxy, p.y); });
+    const sc = 88 / Math.max(mxx - mnx, mxy - mny, .01), ox = 54 - (mnx + mxx) / 2 * sc, oy = 54 - (mny + mxy) / 2 * sc;
+    x.strokeStyle = '#ff5c39'; x.lineWidth = 4; x.lineCap = 'round';
+    for (const [a, b] of BONES) { x.beginPath(); x.moveTo(ox + pts[a].x * sc, oy + pts[a].y * sc); x.lineTo(ox + pts[b].x * sc, oy + pts[b].y * sc); x.stroke(); }
+  });
+}
+function capturePose() {
+  if (!players[0].sm) { cue('Place-toi dans le cadre avant de capturer', 'info'); return; }
+  let n = 3; $('cdNum').textContent = n; $('cdTxt').textContent = 'Prends la pose à capturer'; $('cdOv').hidden = false; beep(600);
+  const t = setInterval(() => { n--; if (n > 0) { $('cdNum').textContent = n; beep(600); return; } clearInterval(t); $('cdOv').hidden = true;
+    const pl = players[0]; if (!pl.sm) { cue('Personne détectée, réessaie', 'bad'); return; }
+    poses.push({ v: poseVector(pl.sm.w), n: pl.sm.n.map(p => ({ x: +p.x.toFixed(4), y: +p.y.toFixed(4) })) });
+    store.set('poses', poses); pl.poseIdx = 0; renderThumbs(); cue(`Pose ${poses.length} enregistrée`, 'ok'); beep(1000); }, 1000);
+}
+function renderBoard() {
+  const ok = !['hold', 'match'].includes(EX[st.ex].mode);
+  const b = store.get('board', []).filter(r => r.ex === st.ex).sort((a, c) => c.s - a.s || c.r - a.r).slice(0, 10);
+  $('board').innerHTML = !ok ? '<div><span>Défi disponible pour les exercices à répétitions</span></div>'
+    : b.length ? b.map((r, i) => `<div><span>${i + 1}. ${esc(r.n)}</span><span>${r.s} propres / ${r.r}</span></div>`).join('') : `<div><span>Aucun score pour ${esc(EX[st.ex].name)}</span></div>`;
+}
+const exLabel = id => id.startsWith('circuit:') ? 'Circuit ' + (CIRCUITS.find(c => 'circuit:' + c.id === id)?.name || '') : (EX[id]?.name || id);
+function renderHist() {
+  const h = store.get('history', []);
+  $('hist').innerHTML = h.length ? h.slice(0, 40).map(e => `<div><span>${esc(exLabel(e.ex))}${e.mode === 'challenge' ? ' · défi' : ''}${e.duel ? ' · ' + esc(e.who) : ''}</span><span>${EX[e.ex]?.mode === 'hold' ? e.hold + ' s' : `${e.good}/${e.reps}`} · ${new Date(e.d).toLocaleDateString('fr-CH', { day: '2-digit', month: '2-digit' })}</span></div>`).join('') : '<div><span>Pas encore de séance</span></div>';
+}
+function openModal(html) { $('modalCard').innerHTML = html; $('modal').hidden = false; $('modalCard').querySelectorAll('[data-close]').forEach(b => b.onclick = closeModal); }
+function closeModal() { $('modal').hidden = true; cancelAnimationFrame(replayRAF); $('modalCard').innerHTML = ''; }
+let wakeLock = null;
+async function keepAwake() { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} }
+function releaseAwake() { try { wakeLock?.release(); } catch {} wakeLock = null; }
+
+/* ============ événements ============ */
+$('camBtn').onclick = () => { ac ??= new AudioContext(); startCamera(); };
+$('fileIn').onchange = e => e.target.files[0] && startFile(e.target.files[0]);
+$('startBtn').onclick = start;
+$('stopBtn').onclick = () => { if (st.phase === 'run' || st.phase === 'rest' || st.phase === 'between') finishSession(null); else stopAll(); };
+$('resetBtn').onclick = () => { stopAll(); players.forEach(p => { p.resetSession(); p.cal = {}; }); renderStats(); renderCalInfo(); cue('Compteurs et calibration remis à zéro', 'info', 1200); };
+$('exList').onclick = e => { const b = e.target.closest('[data-ex]'); if (!b || b.disabled) return; if (st.phase !== 'idle' && st.phase !== 'done') stopAll(); selectEx(b.dataset.ex); };
+$('circList').onclick = e => { const b = e.target.closest('[data-circ]'); if (!b) return; st.circuit = CIRCUITS.find(c => c.id === b.dataset.circ); renderCircuits(); };
+document.querySelector('.tabs').onclick = e => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); };
+$('tDuel').onchange = e => {
+  stopAll(); st.duel = e.target.checked;
+  if (st.duel && EX[st.ex].mode === 'match') selectEx('squat');
+  if (ready) detector.setNumPoses(st.duel ? 2 : 1);
+  players[1].resetSession(); renderEx(); renderStats(); renderHUD();
+  cue(st.duel ? 'Duel : une personne à gauche, une à droite' : 'Mode solo', 'info', 1500);
+};
+$('addPose').onclick = capturePose;
+$('clearPose').onclick = () => { poses = []; store.set('poses', poses); players[0].poseIdx = 0; renderThumbs(); renderHUD(); };
+$('placeSkip').onclick = () => { if (st.phase === 'placing') countdown(); };
+$('tMirror').onchange = applyMirror;
+$('tCalib').onchange = renderCalInfo;
+$('setModel').value = store.get('model', 'auto');
+$('setModel').onchange = e => { store.set('model', e.target.value); loadModel(wantedKind()); };
+$('setFacing').onchange = () => { if (video.srcObject) startCamera(); };
+$('flipBtn').onclick = () => { $('setFacing').value = $('setFacing').value === 'user' ? 'environment' : 'user'; players.forEach(p => p.sm = null); startCamera().then(() => cue($('setFacing').value === 'user' ? 'Caméra avant' : 'Caméra arrière', 'info', 900)); };
+['setReps', 'setSets', 'setRest', 'setHold'].forEach(id => { const v = store.get(id); if (v) $(id).value = v; $(id).addEventListener('change', () => { store.set(id, $(id).value); renderHUD(); }); });
+['tVoice', 'tAngles', 'tCalib', 'tGuide', 'tGhost'].forEach(id => { const v = store.get(id); if (v !== undefined) $(id).checked = v; $(id).addEventListener('change', () => store.set(id, $(id).checked)); });
+$('copyHist').onclick = async () => {
+  const h = store.get('history', []);
+  const csv = 'date;exercice;mode;duel;joueur;reps;propres;partielles;tenue_s;duree_s\n' + h.map(e => [new Date(e.d).toISOString(), exLabel(e.ex), e.mode, e.duel ? 'oui' : 'non', e.who || '', e.reps, e.good, e.partial, e.hold, e.dur].join(';')).join('\n');
+  try { await navigator.clipboard.writeText(csv); cue('Historique copié', 'ok'); } catch { cue('Copie impossible dans ce navigateur', 'bad'); }
+};
+$('clearHist').onclick = () => { store.set('history', []); renderHist(); };
+$('modal').onclick = e => { if (e.target.id === 'modal') closeModal(); };
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input,select') || !$('modal').hidden) return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') { e.preventDefault(); if (!$('startBtn').disabled) start(); }
+  else if (k === 'r') $('resetBtn').click();
+  else if (k === 'm') { $('tMirror').checked = !$('tMirror').checked; applyMirror(); }
+  else if (k === 'v') { $('tVoice').checked = !$('tVoice').checked; cue('Voix ' + ($('tVoice').checked ? 'activée' : 'coupée'), 'info', 900); }
+  else if (k === 'f') { document.fullscreenElement ? document.exitFullscreen() : $('stage').requestFullscreen?.().catch(() => {}); }
+  else if (k === 'c' && st.ex === 'pose') capturePose();
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { lastNow = 0; schedule(); if (st.phase === 'run') keepAwake(); } });
+video.addEventListener('play', schedule);
+
+/* installation (PWA) */
+let deferredPrompt = null;
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; $('installBtn').hidden = false; });
+if (isIOS && !standalone) $('installBtn').hidden = false;
+$('installBtn').onclick = async () => {
+  if (deferredPrompt) { deferredPrompt.prompt(); await deferredPrompt.userChoice.catch(() => {}); deferredPrompt = null; $('installBtn').hidden = true; return; }
+  openModal(`<h3>Installer Stancio</h3><p>Sur iPhone ou iPad : touche le bouton <b>Partager</b> de Safari, puis <b>Sur l’écran d’accueil</b>. L’app s’ouvrira ensuite en plein écran et fonctionnera même hors connexion.</p><div class="grid2"><button class="btn pri" data-close>OK</button></div>`);
+};
+if ('serviceWorker' in navigator && !BENCH && location.hostname !== 'localhost') navigator.serviceWorker.register('sw.js').catch(() => {});
+
+/* ============ banc de test (développement) ============ */
+if (DEBUG) window.__stancio = { dbg, players, st, EX };
+async function runBench() {
+  $('tVoice').checked = false; $('tGuide').checked = false;
+  $('setReps').value = 999; $('setSets').value = 1;
+  if (Q.get('calib') === '0') $('tCalib').checked = false;
+  selectEx(Q.get('ex') || 'squat', true);
+  await loadModel(Q.get('model') || 'lite');
+  $('startOv').hidden = true;
+  st.block = { kind: 'reps', target: 999 }; st.phase = 'run'; players[0].mark();
+  const dir = Q.get('frames'), n = +Q.get('n'), fpsB = +(Q.get('fps') || 15);
+  for (let k = 1; k <= n; k++) {
+    const blob = await (await fetch(`_bench/${dir}/${String(k).padStart(4, '0')}.jpg`)).blob();
+    const bmp = await createImageBitmap(blob); benchDims = [bmp.width, bmp.height];
+    const t = (k - 1) / fpsB;
+    await new Promise(res => { const go = () => { if (!detector.push(bmp, t * 1000, r => { onResult(r, t * 1000); res(); })) setTimeout(go, 5); }; go(); });
+  }
+  const S = players[0].S;
+  window.__bench = { reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[st.ex] || null, where: detector.where, delegate: detector.delegate };
+}
+
+/* ============ init ============ */
+renderEx(); renderCircuits(); renderBoard(); renderHist(); renderStats(); renderCalInfo(); updateButtons();
+if (BENCH) runBench(); else loadModel(wantedKind());

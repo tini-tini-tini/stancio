@@ -1,0 +1,43 @@
+# Stancio · coach de mouvement
+
+Web app (installable, hors ligne) qui compte les répétitions et corrige la posture en direct avec la caméra, grâce à **MediaPipe Pose Landmarker** (Google AI Edge). Tout le calcul se fait sur l'appareil : aucune image n'est envoyée.
+
+## Fonctionnalités
+- **16 exercices** : squat, fentes, chaise, soulevé de terre, pont fessier, pompes, tractions, dips, développé épaules, curl, abdos, gainage, mountain climbers, jumping jacks, burpees, montées de genoux, + mode **Imiter** (séquences de poses).
+- **Calibration personnelle** : les 2 premières répétitions mesurent l'amplitude de la personne et ajustent les seuils (dans des limites raisonnables).
+- **Vérification de l'angle de caméra** (face / profil) et **guide de placement** avant de démarrer.
+- **Circuits** prêts à l'emploi (Découverte, HIIT 40/20, Renfo débutant, Haut du corps), enchaînement automatique avec repos.
+- **Mode duel** : deux personnes devant la même caméra, un compteur chacun.
+- **Défi 60 s** avec classement local.
+- **Replay** au ralenti de la répétition la moins propre en fin de séance.
+- Coaching vocal en français, historique exportable en CSV.
+
+## Performance
+- Détection dans un **Web Worker** (l'affichage reste fluide), repli automatique sur le fil principal (Safari).
+- Images réduites à 512 px avant analyse, une seule image en cours de traitement à la fois.
+- **Modèle automatique** : « full » sur ordinateur puissant, « lite » sur mobile, et passage au modèle plus léger si la fluidité chute.
+- **PWA** : installable sur l'écran d'accueil, modèle et moteur mis en cache pour un usage hors ligne.
+
+## Structure
+```
+index.html            interface
+css/app.css           styles
+js/app.js             moteur (joueurs, calibration, blocs, rendu)
+js/exercises.js       exercices, catégories, circuits (déclaratifs)
+js/detector.js        détecteur (worker ou fil principal)
+pose-worker.js        worker MediaPipe
+sw.js                 service worker (hors ligne)
+```
+
+## Ajouter un exercice
+Dans `js/exercises.js`, un objet déclaratif suffit :
+```js
+monExo: { name: '…', view: 'side', full: true, hint: '…',
+  joints: { l: [11, 23, 25], r: [12, 24, 26] }, rest: 160, peak: 100, minDur: 1, calTol: 10,
+  partial: 'Message si l’amplitude est incomplète',
+  metric: c => c.bi(s => c.A(s.h, s.k, s.a)),
+  checks: [{ id: 'x', msg: '…', from: .5, hl: [25, 26], bad: c => … }] }
+```
+
+## Validation
+Seuils réglés sur de vraies vidéos (squats 5/5, abdos 6/6, tractions 20/21, pompes 12 sur une vidéo multi-angles), via un banc de test qui rejoue les images une à une (`?bench=1`).

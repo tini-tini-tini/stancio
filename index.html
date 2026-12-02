@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1216">
+<meta name="description" content="Stancio compte tes répétitions et corrige ta posture en direct avec la caméra. Tout reste sur ton appareil.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Stancio">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<title>Stancio · coach de mouvement</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;800&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div class="app">
+  <div class="stage" id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="cv"></canvas>
+    <div class="flash" id="flash"></div>
+    <div class="hud">
+      <div class="pl p0" id="hud0"><div class="tag" id="tag0">Gauche</div><div class="count" id="count0">0</div><div class="sub" id="sub0"></div></div>
+      <div class="pl p1" id="hud1" hidden><div class="tag">Droite</div><div class="count" id="count1">0</div><div class="sub" id="sub1"></div></div>
+      <div class="timer" id="timer" hidden></div>
+      <div class="perf" id="perf"></div>
+      <div class="gauge g0" id="gauge0"><b></b><i></i></div>
+      <div class="gauge g1" id="gauge1" hidden><b></b><i></i></div>
+      <div class="place" id="place" hidden><span id="placeMsg"></span><small id="placeHint"></small><button class="btn ghost" id="placeSkip">Commencer quand même</button></div>
+      <div class="cue" id="cue"></div>
+    </div>
+    <button class="flip" id="flipBtn" hidden aria-label="Changer de caméra" title="Changer de caméra"><svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><path d="M9 13a3 3 0 0 1 5.2-2M15 13a3 3 0 0 1-5.2 2"/><path d="M14.5 9.5v1.6h-1.6M9.5 16.5v-1.6h1.6"/></svg></button>
+    <div class="overlay" id="startOv">
+      <div>
+        <div class="logo">Stancio</div>
+        <p>Compte tes répétitions et corrige ta posture en direct. Tout tourne sur ton appareil : aucune image ne quitte ton téléphone ou ton ordinateur.</p>
+        <div class="row">
+          <button class="btn pri" id="camBtn">Activer la caméra</button>
+          <label class="btn" id="fileLbl">Analyser une vidéo<input type="file" accept="video/*" id="fileIn" hidden></label>
+        </div>
+        <p class="small" id="loadMsg">Chargement du modèle…</p>
+      </div>
+    </div>
+    <div class="overlay" id="cdOv" hidden><div><div class="big" id="cdNum">3</div><p id="cdTxt"></p></div></div>
+    <div class="overlay" id="restOv" hidden><div><p id="restLbl">Récupération</p><div class="big" id="restNum">60</div><p id="restTxt"></p><button class="btn" id="skipRest">Passer</button></div></div>
+  </div>
+
+  <aside class="panel">
+    <div class="brand"><b>Stancio</b><span>coach de mouvement</span><button class="btn ghost" id="installBtn" hidden>Installer</button></div>
+
+    <div class="tabs" role="tablist">
+      <button role="tab" data-mode="free" aria-selected="true">Libre</button>
+      <button role="tab" data-mode="circuit" aria-selected="false">Circuits</button>
+      <button role="tab" data-mode="challenge" aria-selected="false">Défi 60 s</button>
+    </div>
+
+    <section id="exSec">
+      <div id="exList"></div>
+      <div class="hint" id="exHint"></div>
+      <div id="poseBox" hidden>
+        <div class="poses" id="poseThumbs"></div>
+        <div class="grid2" style="margin-top:8px"><button class="btn" id="addPose">+ Capturer une pose</button><button class="btn" id="clearPose">Effacer</button></div>
+        <div class="hint">Enchaîne plusieurs poses pour créer une séquence. Chaque séquence complète compte comme une répétition.</div>
+      </div>
+    </section>
+
+    <section id="circSec" hidden>
+      <div class="circ" id="circList"></div>
+    </section>
+
+    <label class="tg duel"><input type="checkbox" id="tDuel"><span><b>Mode duel</b> · deux personnes devant la même caméra</span></label>
+
+    <section class="actions">
+      <button class="btn pri" id="startBtn" disabled>Démarrer</button>
+      <button class="btn" id="resetBtn">Réinitialiser</button>
+      <button class="btn" id="stopBtn">Terminer</button>
+    </section>
+
+    <section>
+      <h2>Séance en cours</h2>
+      <div class="stats">
+        <div><b id="sGood">0</b><span>propres</span></div>
+        <div><b id="sForm">–</b><span>forme</span></div>
+        <div><b id="sPart">0</b><span>partielles</span></div>
+        <div><b id="sTempo">–</b><span>tempo</span></div>
+      </div>
+      <div class="reps" id="repBar"></div>
+      <div class="faults" id="faultSum"></div>
+      <div class="faults" id="calInfo"></div>
+    </section>
+
+    <section>
+      <h2>Réglages</h2>
+      <div class="grid2">
+        <label class="f">Répétitions / série<input type="number" id="setReps" min="1" max="100" value="12"></label>
+        <label class="f">Séries<input type="number" id="setSets" min="1" max="20" value="3"></label>
+        <label class="f">Repos (s)<input type="number" id="setRest" min="0" max="600" value="60"></label>
+        <label class="f">Tenue (s)<input type="number" id="setHold" min="5" max="600" value="45"></label>
+        <label class="f">Modèle<select id="setModel"><option value="auto">Automatique</option><option value="lite">Rapide (lite)</option><option value="full">Précis (full)</option><option value="heavy">Très précis (heavy)</option></select></label>
+        <label class="f">Caméra<select id="setFacing"><option value="user">Avant</option><option value="environment">Arrière</option></select></label>
+      </div>
+      <div class="toggles">
+        <label class="tg"><input type="checkbox" id="tVoice" checked>Voix</label>
+        <label class="tg"><input type="checkbox" id="tMirror" checked>Miroir</label>
+        <label class="tg"><input type="checkbox" id="tAngles" checked>Angles</label>
+        <label class="tg"><input type="checkbox" id="tCalib" checked>Calibration auto</label>
+        <label class="tg"><input type="checkbox" id="tGuide" checked>Guide de placement</label>
+        <label class="tg"><input type="checkbox" id="tGhost" checked>Fantôme (poses)</label>
+      </div>
+    </section>
+
+    <section>
+      <h2>Classement défi 60 s</h2>
+      <div class="list" id="board"></div>
+    </section>
+
+    <section>
+      <h2>Historique</h2>
+      <div class="list" id="hist"></div>
+      <div class="grid2" style="margin-top:8px"><button class="btn" id="copyHist">Copier en CSV</button><button class="btn" id="clearHist">Effacer</button></div>
+    </section>
+
+    <details><summary>Raccourcis et confidentialité</summary>
+      <p class="small">Espace : démarrer / pause · R : réinitialiser · M : miroir · V : voix · F : plein écran · C : capturer une pose.</p>
+      <p class="small">La vidéo est analysée localement par MediaPipe (Google AI Edge). Rien n'est envoyé : l'historique et le classement restent dans ce navigateur.</p>
+    </details>
+  </aside>
+</div>
+
+<div class="modal" id="modal" hidden><div class="card" id="modalCard"></div></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
