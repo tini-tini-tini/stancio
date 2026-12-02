@@ -15,7 +15,7 @@ Web app (installable, hors ligne) qui compte les répétitions et corrige la pos
 ## Performance
 - Détection dans un **Web Worker** (l'affichage reste fluide), repli automatique sur le fil principal (Safari).
 - Images réduites à 512 px avant analyse, une seule image en cours de traitement à la fois.
-- **Modèle automatique** : « full » sur ordinateur puissant, « lite » sur mobile, et passage au modèle plus léger si la fluidité chute.
+- **Modèle automatique** : « lite » partout (aussi fiable que « full » sur le banc de test, plus léger, moins de pertes de détection) ; « full » et « heavy » restent disponibles dans les réglages, avec retour au plus léger si la fluidité chute.
 - **PWA** : installable sur l'écran d'accueil, modèle et moteur mis en cache pour un usage hors ligne.
 
 ## Structure
@@ -55,5 +55,7 @@ Banc de test sur 24 vidéos réelles de squats, pompes (profil, face, trois-quar
 |---|---|---|---|
 | Moteur initial | 71 % | 79 % | 1,58 rép. |
 | Moteur actuel | **88 %** | **96 %** | **0,33 rép.** |
+
+Avec le modèle « full », les comptes sont identiques à « lite » sur 23 vidéos sur 24 une fois la personne détectée ; « full » perd plus souvent la personne en début de séquence.
 
 Limite connue : caméra trop proche (la personne remplit l'image, bassin invisible), signalée par le guide de placement.

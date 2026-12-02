@@ -135,7 +135,9 @@ function coach(pl, msg, kind = 'bad') { cue(msg, kind, 1800, pl); say(st.duel ? 
 const detector = new Detector();
 let modelKind = '', ready = false, slowSecs = 0;
 const isMobile = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
-const autoKind = () => (!isMobile && (navigator.hardwareConcurrency || 4) >= 8) ? 'full' : 'lite';
+/* Banc de test sur 24 vidéos réelles : le modèle « lite » compte aussi bien que « full » (identique sur 23/24 une fois la personne détectée)
+   et perd moins souvent la personne. Il est aussi 2 à 3 fois plus léger : c'est le choix automatique partout. */
+const autoKind = () => 'lite';
 async function loadModel(kind) {
   ready = false; $('startBtn').disabled = true;
   $('loadMsg').textContent = 'Chargement du modèle…';
@@ -870,14 +872,20 @@ async function runBench() {
   if (Q.get('replay')) {
     const D = await (await fetch(`_bench/${dir}.${Q.get('replay')}.json`)).json();
     benchDims = D.dims;
-    D.frames.forEach((r, k) => onResult(r, k / fpsB * 1000));
+    const skip = +(Q.get('skip') || 0);
+    D.frames.forEach((r, k) => { if (k >= skip) onResult(r, k / fpsB * 1000); });
   } else {
     const dump = [];
+    const warm = +(Q.get('warm') || 0);   // démarrage du modèle, comme pendant le placement et le compte à rebours
+    if (warm) {
+      const bmp0 = await createImageBitmap(await (await fetch(`_bench/${dir}/0001.jpg`)).blob());
+      for (let i = 0; i < warm; i++) await new Promise(res => { const go = () => { if (!detector.push(bmp0, i * 66, () => res())) setTimeout(go, 5); }; go(); });
+    }
     for (let k = 1; k <= n; k++) {
       const blob = await (await fetch(`_bench/${dir}/${String(k).padStart(4, '0')}.jpg`)).blob();
       const bmp = await createImageBitmap(blob); benchDims = [bmp.width, bmp.height];
       const t = (k - 1) / fpsB;
-      await new Promise(res => { const go = () => { if (!detector.push(bmp, t * 1000, r => {
+      await new Promise(res => { const go = () => { if (!detector.push(bmp, warm * 66 + 66 + t * 1000, r => {
         const R = (a, d) => (a || []).map(p => p.map(q => ({ x: +q.x.toFixed(d), y: +q.y.toFixed(d), z: +q.z.toFixed(d), visibility: +(q.visibility ?? 0).toFixed(3) })));
         dump.push({ landmarks: R(r.landmarks, 4), worldLandmarks: R(r.worldLandmarks, 4) });
         onResult(r, t * 1000); res(); })) setTimeout(go, 5); }; go(); });
