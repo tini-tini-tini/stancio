@@ -18,6 +18,18 @@ Web app (installable, hors ligne) qui compte les répétitions et corrige la pos
 - **Vitesse et fatigue** : vitesse de la poussée mesurée entre 20 % et 80 % de l'amplitude (interpolée entre les images), perte de vitesse des 2 dernières répétitions par rapport aux 2 premières ; conseils vocaux à −30 % et −45 % pour les exercices de renforcement, à partir de la 5ᵉ répétition.
 - **Asymétrie gauche/droite** : signalée seulement caméra de face, écart ≥ 15° et régulier.
 
+## Mouvement libre et exercices appris
+- **Mouvement libre** : compte n'importe quel mouvement répétitif sans connaître l'exercice. Analyse en composantes principales de 16 angles et 3 hauteurs du corps sur 5 s, puis cycles aller-retour sur l'axe principal. Sur le banc de test : 83 % exacts, 92 % à ±1, aucun faux comptage en gainage.
+- **Compteur de contrôle** : ce même compteur tourne en parallèle de chaque exercice à répétitions. Le résumé signale un écart net, qui révèle souvent un cadrage à revoir.
+- **Apprendre un exercice** : 3 à 5 répétitions pendant 12 s suffisent. Stancio repère les répétitions, choisit l'articulation la plus mobile et bien visible, et construit un modèle moyen du mouvement (40 points × 19 mesures). Ensuite, il compte ce mouvement et donne à chaque répétition une note de ressemblance (alignement DTW), en nommant l'articulation qui s'écarte le plus. Les exercices appris restent sur l'appareil. C'est la base prévue pour le Tai-chi.
+  - Comptage sur le banc de test, sans rien savoir de l'exercice : 71 % exacts, 88 % à ±1.
+  - Notes de ressemblance : médiane 90 pour le même exercice, 0 pour un autre.
+
+## Conditions et énergie
+- **Calibration conservée** sur l'appareil. Elle est refaite automatiquement après 3 répétitions partielles d'affilée.
+- **Économie de batterie** : 1 image sur 3 analysée hors séance et pendant les repos, 1 sur 2 quand le corps est immobile pendant une séance, toutes dès que ça bouge.
+- **Alertes de prise de vue** : pièce trop sombre (luminance moyenne mesurée toutes les 2 s), détection instable (articulations clés mal vues), analyse trop lente.
+
 ## Performance
 - Détection dans un **Web Worker** (l'affichage reste fluide), repli automatique sur le fil principal (Safari).
 - Images réduites à 512 px avant analyse, une seule image en cours de traitement à la fois.
@@ -31,6 +43,8 @@ css/app.css           styles
 js/app.js             moteur (joueurs, calibration, blocs, rendu)
 js/exercises.js       exercices, catégories, circuits (déclaratifs)
 js/recognize.js       reconnaissance automatique de l'exercice
+js/universal.js       compteur universel (mouvement libre, contrôle)
+js/custom.js          apprentissage d'un exercice et note de ressemblance
 js/detector.js        détecteur (worker ou fil principal)
 pose-worker.js        worker MediaPipe
 sw.js                 service worker (hors ligne)
