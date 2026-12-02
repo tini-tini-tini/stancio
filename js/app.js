@@ -1,11 +1,12 @@
 import { Detector } from './detector.js';
 import { EX, SIDE, ICON, CATEGORIES, CIRCUITS, FAULT_LABEL, MATCH_ANGLES, MATCH_HL } from './exercises.js';
+import { frameFeatures, Recognizer } from './recognize.js';
 
 /* ============ utilitaires ============ */
 const Q = new URLSearchParams(location.search);
 const BENCH = Q.has('bench');
 const DEBUG = Q.has('debug') || BENCH;
-const dbg = { log: [], reps: [] };
+const dbg = { log: [], reps: [], locks: [], track: [] };
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -15,7 +16,7 @@ const store = {
 };
 const median = a => { const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
 const COL = ['#ff5c39', '#3aa0ff'];
-const ENG = { oeMin: 1.2, oeBetaN: 6, oeBetaW: 3, confirm: 2, partialMin: .5, minVis: .55, ang: 'blend', tilt: 1, front: 1, biGap: .15, pIn: .35, pOut: .2, latch: 1500 };
+const ENG = { oeMin: 1.2, oeBetaN: 6, oeBetaW: 3, confirm: 2, partialMin: .5, minVis: .55, ang: 'blend', tilt: 1, front: 1, lock: 1, biGap: .15, pIn: .35, pOut: .2, latch: 1500, autoBuf: 6000, autoSwitch: 3500, lockMax: 1.2, velWarn: .3, velStop: .45, asymMin: 15, asymFront: .55 };
 for (const k of Object.keys(ENG)) if (Q.has('e_' + k)) ENG[k] = isNaN(+Q.get('e_' + k)) ? Q.get('e_' + k) : +Q.get('e_' + k);
 const PNAME = ['Gauche', 'Droite'];
 const video = $('video'), cv = $('cv'), g = cv.getContext('2d');
@@ -80,14 +81,14 @@ function makeCtx(pl, ex) {
 /* ============ joueurs ============ */
 const newRep = () => ({ phase: 'rest', p: 0, max: 0, t0: 0, tLeave: 0, tPeak: 0, hold: 0, lastT: 0, faults: new Set(), frames: [], restExt: null, vRest: null, vPeak: null, full: false });
 class Player {
-  constructor(i) { this.i = i; this.sm = null; this.lastSeen = 0; this.cal = {}; this.resetSession(); }
+  constructor(i) { this.i = i; this.sm = null; this.lastSeen = 0; this.cal = {}; this.track = null; this.resetSession(); }
   resetSession() {
-    this.S = { reps: 0, good: 0, partial: 0, list: [], faults: {}, hold: 0, clean: 0, durs: [] };
-    this.base = { reps: 0, good: 0, hold: 0 }; this.replays = []; this.steps = [];
+    this.S = { reps: 0, good: 0, partial: 0, list: [], faults: {}, hold: 0, clean: 0, durs: [], vel: [], asym: [] };
+    this.base = { reps: 0, good: 0, hold: 0 }; this.blockVel = []; this.velLoss = 0; this.velWarned = 0; this.replays = []; this.steps = [];
     this.poseIdx = 0; this.poseHold = 0; this.resetRep();
   }
   resetRep() { this.leanBase = null; this.rep = newRep(); this.alt = [newRep(), newRep()]; this.seq = { s: 0, t0: 0, upT: 0, frames: [], faults: new Set(), jump: false }; this.bad = {}; this.hl = new Set(); this.viewBad = 0; this.p = 0; this.labels = []; this.match = null; }
-  mark() { this.base = { reps: this.S.reps, good: this.S.good, hold: this.S.hold }; }
+  mark() { this.base = { reps: this.S.reps, good: this.S.good, hold: this.S.hold }; this.blockVel = []; this.velLoss = 0; this.velWarned = 0; }
   get blockReps() { return this.S.reps - this.base.reps; }
   get blockGood() { return this.S.good - this.base.good; }
   get blockHold() { return this.S.hold - this.base.hold; }
@@ -100,7 +101,9 @@ const st = {
   phase: 'idle', paused: false, sessionStart: 0, block: null, placeOkT: 0, set: 1
 };
 const active = () => st.duel ? players : [players[0]];
-const exDef = () => EX[st.ex];
+/* exercice réellement analysé : en mode Auto, celui qui a été reconnu */
+const curExId = () => st.ex === 'auto' ? (st.autoEx || 'auto') : st.ex;
+const exDef = () => EX[curExId()];
 const settings = () => ({ reps: +$('setReps').value || 12, sets: +$('setSets').value || 3, rest: Math.max(0, +$('setRest').value || 0), hold: +$('setHold').value || 45 });
 const counting = () => st.phase === 'run' && !st.paused;
 let poses = store.get('poses', []);
@@ -142,7 +145,7 @@ async function loadModel(kind) {
   ready = false; $('startBtn').disabled = true;
   $('loadMsg').textContent = 'Chargement du modèle…';
   try {
-    await detector.init(kind, st.duel ? 2 : 1, Q.get('where') || 'auto');
+    await detector.init(kind, st.duel ? 3 : 2, Q.get('where') || 'auto');
     modelKind = kind; ready = true; slowSecs = 0;
     $('loadMsg').textContent = `Modèle prêt (${kind}).`;
     updateButtons();
@@ -226,10 +229,47 @@ function onResult(r, now) {
   $('perf').textContent = `${fps.toFixed(0)} img/s · ${detector.ms.toFixed(0)} ms · ${modelKind}/${detector.delegate} · ${detector.where === 'worker' ? 'worker' : 'principal'}`;
 }
 function hipX(n) { const x = (n[23].x + n[24].x) / 2; return $('tMirror').checked ? 1 - x : x; }
-function assign(found) {
+/* Boîte englobante d'une personne (coordonnées image normalisées) */
+function poseBox(n) {
+  let x0 = 1, x1 = 0, y0 = 1, y1 = 0;
+  for (let i = 0; i < 33; i++) { if ((n[i].visibility ?? 1) < .3) continue; x0 = Math.min(x0, n[i].x); x1 = Math.max(x1, n[i].x); y0 = Math.min(y0, n[i].y); y1 = Math.max(y1, n[i].y); }
+  const cx = (n[23].x + n[24].x) / 2, cy = (n[23].y + n[24].y) / 2;   // le bassin bouge peu dans la plupart des exercices
+  return { cx, cy, size: Math.max(.05, Math.hypot(x1 - x0, y1 - y0)), area: Math.max(0, (x1 - x0) * (y1 - y0)) };
+}
+/* Suivi de la personne : on garde celle qui reste au même endroit avec la même taille, pour ne pas
+   « sauter » sur quelqu'un qui passe derrière. Ré-accrochage sur la plus grande et la plus centrée si on la perd. */
+function pickTracked(pl, found, now) {
+  if (!found.length) return null;
+  const boxes = found.map(f => ({ f, b: poseBox(f.n) }));
+  const T = pl.track;
+  const cost = b => Math.hypot(b.cx - T.cx, b.cy - T.cy) / T.size + .5 * Math.abs(Math.log(b.size / T.size));
+  if (T && now - T.seen > 1500 && now - T.seen < 6000) {   // perdue depuis peu : on reprend la plus proche de sa dernière position
+    const near = boxes.reduce((a, c) => cost(c.b) < cost(a.b) ? c : a);
+    if (cost(near.b) < 2.5) { Object.assign(T, { cx: near.b.cx, cy: near.b.cy, size: near.b.size, seen: now }); return near.f; }
+  }
+  const score = b => b.size * Math.max(.1, 1 - 1.6 * Math.abs(b.cx - .5));   // la plus centrée (le guide de placement centre l'utilisateur) et la plus grande
+  if (!T || now - T.seen > 1500) {
+    const best = boxes.reduce((a, c) => score(c.b) > score(a.b) ? c : a);
+    pl.track = { cx: best.b.cx, cy: best.b.cy, size: best.b.size, seen: now }; return best.f;
+  }
+  const best = boxes.reduce((a, c) => cost(c.b) < cost(a.b) ? c : a);
+  if (DEBUG) dbg.track.push([+(now / 1000).toFixed(2), boxes.indexOf(best), +cost(best.b).toFixed(2), boxes.map(x => [+x.b.cx.toFixed(2), +x.b.cy.toFixed(2), +x.b.size.toFixed(2)]), [+T.cx.toFixed(2), +T.cy.toFixed(2), +T.size.toFixed(2)]]);
+  /* quelqu'un de nettement plus grand et plus centré depuis plus d'une seconde (ex. l'utilisateur qui arrive
+     alors qu'une autre personne était déjà dans le champ) : on bascule, mais jamais au milieu d'une répétition */
+  const top = boxes.reduce((a, c) => score(c.b) > score(a.b) ? c : a);
+  if (top !== best && score(top.b) > 2 * score(best.b) && pl.rep.phase === 'rest') {
+    pl.candT ||= now;
+    if (now - pl.candT > 1000) { pl.candT = 0; Object.assign(T, { cx: top.b.cx, cy: top.b.cy, size: top.b.size, seen: now }); pl.oe = null; pl.sm = null; return top.f; }
+  } else pl.candT = 0;
+  if (cost(best.b) > ENG.lockMax) return null;          // personne ne correspond : on attend plutôt que de changer de personne
+  const k = .3; T.cx += (best.b.cx - T.cx) * k; T.cy += (best.b.cy - T.cy) * k; T.size += (best.b.size - T.size) * k; T.seen = now;
+  return best.f;
+}
+function assign(found, now) {
   players.forEach(p => p.raw = null);
-  if (!st.duel) { players[0].raw = found[0] || null; return; }
-  const sorted = found.slice(0, 2).sort((a, b) => hipX(a.n) - hipX(b.n));
+  if (!st.duel) { players[0].raw = ENG.lock ? pickTracked(players[0], found, now) : (found[0] || null); return; }
+  found = found.slice().sort((a, b) => poseBox(b.n).size - poseBox(a.n).size).slice(0, 2);   // en duel : les deux personnes les plus grandes
+  const sorted = found.sort((a, b) => hipX(a.n) - hipX(b.n));
   if (sorted.length === 2) { players[0].raw = sorted[0]; players[1].raw = sorted[1]; return; }
   if (sorted.length === 1) {
     const x = hipX(sorted[0].n);
@@ -262,14 +302,14 @@ function smooth(pl, w, n, tSec) {
 
 /* ============ calibration personnelle ============ */
 function thresholds(pl, ex) {
-  const cal = pl.cal[st.ex];
+  const cal = pl.cal[curExId()];
   if (cal?.done) return cal;
   if ($('tCalib').checked && ex.calTol) { const dir = Math.sign(ex.peak - ex.rest); return { rest: ex.rest, peak: ex.peak - dir * ex.calTol, easing: true }; }
   return { rest: ex.rest, peak: ex.peak };
 }
 function addCalSample(pl, ex, vRest, vPeak) {
   if (!$('tCalib').checked || !ex.calTol || vRest == null || vPeak == null) return;
-  const cal = pl.cal[st.ex] ??= { samples: [] };
+  const cal = pl.cal[curExId()] ??= { samples: [] };
   if (cal.done) return;
   const dir = Math.sign(ex.peak - ex.rest), range = (vPeak - vRest) * dir;
   if (range < .5 * Math.abs(ex.peak - ex.rest)) return;
@@ -286,7 +326,7 @@ function addCalSample(pl, ex, vRest, vPeak) {
 function renderCalInfo() {
   const ex = exDef(), parts = [];
   for (const pl of active()) {
-    const c = pl.cal[st.ex];
+    const c = pl.cal[curExId()];
     if (c?.done) parts.push(`${st.duel ? PNAME[pl.i] + ' : ' : ''}amplitude ${Math.round(c.obsR)}° → ${Math.round(c.obsK)}°, seuil ${Math.round(c.peak)}° (standard ${ex.peak}°)`);
   }
   $('calInfo').textContent = parts.length ? 'Calibration · ' + parts.join(' · ') : ($('tCalib').checked && ex.calTol && !ex.mode?.match(/hold|match|seq/) ? 'Calibration : les 2 premières répétitions servent à mesurer ton amplitude.' : '');
@@ -294,6 +334,37 @@ function renderCalInfo() {
 
 /* ============ analyse ============ */
 function analyse(pl, now, dt) {
+  if (st.ex === 'auto' && !autoStep(pl, now)) { pl.hl = new Set(); pl.labels = []; pl.p = 0; return; }
+  analyseCore(pl, now, dt);
+}
+/* Mode Auto : reconnaît l'exercice sur ~3 s, le verrouille, puis rejoue les images récentes pour compter
+   les répétitions faites pendant la reconnaissance. Change d'exercice si un autre mouvement s'installe durablement. */
+function autoStep(pl, now) {
+  const vw = benchDims ? benchDims[0] : video.videoWidth, vh = benchDims ? benchDims[1] : video.videoHeight;
+  pl.rec ??= new Recognizer(); pl.buf ??= [];
+  const o = pl.rec.push(frameFeatures(pl.sm.n, pl.sm.w, vw, vh), now / 1000);
+  pl.buf.push({ n: pl.sm.n.map(p => ({ ...p })), w: pl.sm.w.map(p => ({ ...p })), t: now });
+  while (pl.buf.length && now - pl.buf[0].t > ENG.autoBuf) pl.buf.shift();
+  if (!st.autoEx) {
+    if (!o.ex) { if (counting()) cue('Commence ton exercice : je le reconnais tout seul', 'info', 900); return false; }
+    lockAuto(pl, o.ex, now); return true;
+  }
+  if (o.ex && o.ex !== st.autoEx) { pl.switchT ||= now; if (now - pl.switchT > ENG.autoSwitch && now - (pl.lastRepT || 0) > ENG.autoSwitch) { lockAuto(pl, o.ex, now); return true; } }
+  else pl.switchT = 0;
+  return true;
+}
+function lockAuto(pl, id, now) {
+  st.autoEx = id; pl.switchT = 0; pl.resetRep();
+  if (st.phase === 'run') { st.block = blockFor(null); pl.mark(); }
+  cue(`Exercice reconnu : ${EX[id].name}`, 'ok', 1600); say(EX[id].name, true);
+  if (DEBUG) dbg.locks.push([+(now / 1000).toFixed(2), id]);
+  // rattrapage : on rejoue les images récentes (déjà lissées) avec l'exercice reconnu
+  const keep = pl.sm, frames = pl.buf.slice(); let tPrev = frames[0]?.t;
+  for (const f of frames) { pl.sm = { n: f.n, w: f.w }; analyseCore(pl, f.t, Math.min(.25, (f.t - tPrev) / 1000)); tPrev = f.t; }
+  pl.sm = keep;
+  renderHUD();
+}
+function analyseCore(pl, now, dt) {
   const ex = exDef(), c = makeCtx(pl, ex), run = counting();
   pl.hl = new Set(); pl.labels = []; pl.match = null; pl.ctx = c;
   if (c.visible < .45) { if (run) cue(st.duel ? `${PNAME[pl.i]} : je ne te vois pas entièrement` : 'Recule : je ne vois pas les articulations clés', 'info', 900, pl); return; }
@@ -340,13 +411,15 @@ function stepMachine(pl, R, v, th, ex, c, now, run) {
   R.dn = p < ENG.pOut ? (R.dn || 0) + 1 : 0;
   if (R.phase === 'rest') {
     if (p < ENG.pOut) { R.tLeave = now; if (R.restExt == null || dir * v < dir * R.restExt) R.restExt = v; }
-    if (R.up >= ENG.confirm) Object.assign(R, { phase: 'move', t0: R.tLeave || now, max: p, tPeak: 0, hold: 0, lastT: now, faults: new Set(), frames: [], vRest: R.restExt ?? th.rest, vPeak: v, full: false });
+    if (R.up >= ENG.confirm) Object.assign(R, { sx: null, tPeakLast: 0, tp: [[R.tLeave || now, R.restExt ?? v]], ratioSum: 0, ratioN: 0, phase: 'move', t0: R.tLeave || now, max: p, tPeak: 0, hold: 0, lastT: now, faults: new Set(), frames: [], vRest: R.restExt ?? th.rest, vPeak: v, full: false });
   } else {
     R.max = Math.max(R.max, p);
     if (dir * v > dir * R.vPeak) R.vPeak = v;
+    if (ex.side && c.both) { const lr = c.each(sd => ex.side(c, sd)); R.sx ??= lr.slice(); lr.forEach((x, k) => { if (dir * x > dir * R.sx[k]) R.sx[k] = x; }); }
     if (ex.fullCheck && p >= .7 && ex.fullCheck(c)) R.full = true;
-    if (p >= .9) { R.tPeak ||= now; R.hold += (now - R.lastT) / 1000; }
+    if (p >= .9) { R.tPeak ||= now; R.tPeakLast = now; R.hold += (now - R.lastT) / 1000; }
     R.lastT = now;
+    (R.tp ??= []).push([now, v]); R.ratioSum = (R.ratioSum || 0) + c.ratio; R.ratioN = (R.ratioN || 0) + 1;
     if (R.frames.length < 240) R.frames.push(snap(pl));
     if (R.dn >= ENG.confirm) finishRep(pl, R, ex, now);
     else if (now - R.t0 > 10000) { R.phase = 'rest'; R.restExt = null; }
@@ -360,21 +433,55 @@ function finishRep(pl, R, ex, now) {
   if (!reached && R.max < ENG.partialMin) return;   // simple agitation, pas une tentative de répétition
   if (!reached) {
     pl.S.partial++; pl.S.list.push('p');
-    pl.replays.push({ frames: R.frames, faults: ['partial'], partial: true, ex: st.ex, dur });
+    pl.replays.push({ frames: R.frames, faults: ['partial'], partial: true, ex: curExId(), dur });
     coach(pl, ex.partial); beep(300, .15); renderStats(); return;
   }
   if (dur < ex.minDur) R.faults.add('tempo');
   if (ex.minHold && R.hold < ex.minHold) R.faults.add('hold');
+  repMetrics(pl, R, ex, now, vRest, vPeak);
   countRep(pl, R.faults, dur, R.frames);
   if (R.faults.has('tempo')) coach(pl, 'Ralentis : contrôle le mouvement');
   else if (R.faults.has('hold')) coach(pl, 'Marque une pause en haut');
 }
+/* Vitesse de la phase concentrique (°/s) et perte de vitesse depuis le début de la série :
+   au-delà de 25 à 40 %, la série approche de l'échec (principe de l'entraînement basé sur la vitesse). */
+/* instant (interpolé entre deux images) où la progression franchit le niveau lvl, en montant ou en descendant */
+function crossT(tp, lvl, up, from, to) {
+  for (let i = Math.max(1, from); i <= to && i < tp.length; i++) {
+    const [t0, p0] = tp[i - 1], [t1, p1] = tp[i];
+    if (up ? (p0 < lvl && p1 >= lvl) : (p0 > lvl && p1 <= lvl)) return t0 + (t1 - t0) * (lvl - p0) / ((p1 - p0) || 1);
+  }
+  return null;
+}
+function repMetrics(pl, R, ex, now, vRest, vPeak) {
+  // progression propre à cette répétition (0 = son départ, 1 = son point extrême) : indépendante des seuils et de la calibration
+  const span = (vPeak - vRest) || 1, tp = (R.tp || []).map(([t, v]) => [t, (v - vRest) / span]);
+  const iPk = tp.findIndex(x => x[1] >= .9), iLast = tp.length - 1 - [...tp].reverse().findIndex(x => x[1] >= .9);
+  if (ex.conc && iPk > 0) {
+    // durée de la poussée entre 20 % et 80 % de l'amplitude : moins sensible au nombre d'images par seconde
+    const a = ex.conc === 'out' ? crossT(tp, .2, true, 1, iPk) : crossT(tp, .8, false, iLast + 1, tp.length - 1);
+    const b = ex.conc === 'out' ? crossT(tp, .8, true, 1, iPk) : crossT(tp, .2, false, iLast + 1, tp.length - 1);
+    if (a != null && b != null && b > a) {
+      const vel = .6 * Math.abs(vPeak - vRest) / Math.max(.08, (b - a) / 1000);
+      pl.S.vel.push(+vel.toFixed(1)); pl.blockVel.push(vel);
+    }
+    const V = pl.blockVel, n = V.length;
+    const ref = n >= 4 ? (V[0] + V[1]) / 2 : null;
+    pl.velLoss = ref ? Math.max(0, 1 - (V[n - 1] + V[n - 2]) / 2 / ref) : 0;
+    const advise = ex.vbt && n >= 5;   // conseils seulement en renforcement, après assez de répétitions
+    if (advise && pl.velLoss >= ENG.velStop && pl.velWarned < 2) { pl.velWarned = 2; coach(pl, `Vitesse −${Math.round(pl.velLoss * 100)} % : tu peux arrêter la série`, 'info'); }
+    else if (advise && pl.velLoss >= ENG.velWarn && pl.velWarned < 1) { pl.velWarned = 1; coach(pl, 'Tu ralentis : encore une ou deux répétitions', 'info'); }
+  }
+  // asymétrie : seulement caméra bien de face (de biais, la perspective crée de faux écarts)
+  if (ex.side && R.sx && R.ratioN && R.ratioSum / R.ratioN > ENG.asymFront) { const dir = Math.sign(ex.peak - ex.rest); pl.S.asym.push(+(dir * (R.sx[0] - R.sx[1])).toFixed(1)); }   // > 0 : côté gauche plus fléchi
+}
 function countRep(pl, faults, dur, frames) {
   const S = pl.S, clean = faults.size === 0;
+  pl.lastRepT = lastNow;
   S.reps++; if (clean) S.good++; if (dur) S.durs.push(dur);
   faults.forEach(f => S.faults[f] = (S.faults[f] || 0) + 1);
   S.list.push(clean ? 'g' : 'f');
-  pl.replays.push({ frames, faults: [...faults], partial: false, ex: st.ex, dur });
+  pl.replays.push({ frames, faults: [...faults], partial: false, ex: curExId(), dur });
   if (pl.replays.length > 40) pl.replays.shift();
   flash(clean);
   if (clean && !st.duel) cue('Propre ✓', 'ok', 600);
@@ -394,7 +501,7 @@ function analyseReps(pl, c, ex, now, run) {
   pl.p = pl.rep.p;
   runChecks(pl, c, ex, pl.rep.phase === 'rest' ? Math.min(pl.p, .2) : pl.p, run, pl.rep);
   addLabels(pl, c, ex);
-  if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), +v.toFixed(1), +pl.p.toFixed(2), pl.rep.phase === 'move' ? 1 : 0, +c.ratio.toFixed(2), +c.A3(...TRIP[st.ex] || [11, 13, 15]).toFixed(1), +c.A2(...TRIP[st.ex] || [11, 13, 15]).toFixed(1), +c.visible.toFixed(2)]);
+  if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), +v.toFixed(1), +pl.p.toFixed(2), pl.rep.phase === 'move' ? 1 : 0, +c.ratio.toFixed(2), +c.A3(...TRIP[curExId()] || [11, 13, 15]).toFixed(1), +c.A2(...TRIP[curExId()] || [11, 13, 15]).toFixed(1), +c.visible.toFixed(2)]);
 }
 function analyseAlt(pl, c, ex, now, run) {
   const th = thresholds(pl, ex), vals = ex.metricLR(c), ids = [SIDE.l.k, SIDE.r.k];
@@ -517,7 +624,7 @@ function restThen(secs, txt, hint, then, nextStep) {
 }
 
 /* ============ démarrage, placement, fin ============ */
-function canRun() { const ex = exDef(); if (st.duel && ex.mode === 'match') return 'Le mode Imiter se fait seul'; if (st.mode === 'challenge' && ex.mode && ex.mode !== 'alt' && ex.mode !== 'seq') return 'Le défi se fait sur un exercice à répétitions'; return null; }
+function canRun() { const ex = EX[st.ex]; if (st.duel && ex.mode === 'match') return 'Le mode Imiter se fait seul'; if (st.duel && ex.mode === 'auto') return 'Le mode Auto se fait seul'; if (st.mode === 'challenge' && ex.mode && ex.mode !== 'alt' && ex.mode !== 'seq') return 'Le défi se fait sur un exercice à répétitions'; return null; }
 function start() {
   if (st.phase === 'run') {
     st.paused = !st.paused; const b = st.block;
@@ -528,7 +635,7 @@ function start() {
   const err = canRun(); if (err) { cue(err, 'info'); return; }
   try { if ($('tVoice').checked) speechSynthesis.speak(new SpeechSynthesisUtterance('')); } catch {}
   ac ??= new AudioContext();
-  players.forEach(p => p.resetSession()); st.set = 1; st.stepIdx = 0;
+  players.forEach(p => { p.resetSession(); p.rec?.reset(); p.buf = []; }); st.set = 1; st.stepIdx = 0; if (st.ex === 'auto') st.autoEx = null;
   if (st.mode === 'circuit') { if (!st.circuit) { cue('Choisis un circuit', 'info'); return; } selectEx(st.circuit.steps[0].ex, true); }
   renderStats(); renderCalInfo();
   st.sessionStart = Date.now(); keepAwake();
@@ -579,7 +686,7 @@ function finishSession(winner) {
   const P = active();
   // historique
   const h = store.get('history', []);
-  P.forEach(p => { if (p.S.reps || p.S.hold > 3) h.unshift({ d: Date.now(), ex: wasMode === 'circuit' ? 'circuit:' + st.circuit.id : st.ex, reps: p.S.reps, good: p.S.good, partial: p.S.partial, hold: Math.round(p.S.hold), dur: Math.round((Date.now() - st.sessionStart) / 1000), mode: wasMode, duel, who: duel ? PNAME[p.i] : '' }); });
+  P.forEach(p => { if (p.S.reps || p.S.hold > 3) h.unshift({ d: Date.now(), ex: wasMode === 'circuit' ? 'circuit:' + st.circuit.id : curExId(), reps: p.S.reps, good: p.S.good, partial: p.S.partial, hold: Math.round(p.S.hold), dur: Math.round((Date.now() - st.sessionStart) / 1000), mode: wasMode, duel, who: duel ? PNAME[p.i] : '' }); });
   store.set('history', h.slice(0, 300)); renderHist();
   // gagnant du duel
   if (duel && !winner) { const sc = P.map(p => wasMode === 'challenge' ? p.S.good : (ex.mode === 'hold' ? p.S.hold : p.S.reps)); winner = sc[0] === sc[1] ? null : P[sc[0] > sc[1] ? 0 : 1]; }
@@ -596,6 +703,9 @@ function finishSession(winner) {
   }
   if (wasMode === 'circuit') html += `<table><tr><td class="small">Étape</td><td class="small">propres / total</td></tr>${P[0].steps.map((s, k) => `<tr><td>${k + 1}. ${esc(EX[s.ex].name)}</td><td>${P.map(p => { const x = p.steps[k]; return EX[x.ex].mode === 'hold' ? `${x.hold} s` : `${x.good}/${x.reps}`; }).join(' · ')}</td></tr>`).join('')}</table>`;
   const ft = faultText(P[0]); if (!duel && ft) html += `<p class="small">${esc(ft)}</p>`;
+  if (!duel) { const vt = P[0].S.vel, at = asymText(P[0]);
+    if (vt.length >= 4) { const ref = (vt[0] + vt[1]) / 2, last = (vt[vt.length - 1] + vt[vt.length - 2]) / 2; html += `<p class="small">Vitesse de poussée : ${Math.round(ref)}°/s sur les 2 premières, ${Math.round(last)}°/s sur les 2 dernières (${ref > 0 ? '−' + Math.max(0, Math.round((1 - last / ref) * 100)) : 0} %).</p>`; }
+    if (at) html += `<p class="small">${esc(at)}.</p>`; }
   const rp = pickReplay(P[0]);
   if (rp) html += `<canvas class="replay" id="replayCv" width="640" height="480"></canvas><p class="small" id="replayTxt">${esc(rp.caption)}</p>`;
   if (wasMode === 'challenge') html += P.map(p => `<label class="f" style="margin:10px 0">Prénom ${duel ? `(${PNAME[p.i].toLowerCase()})` : 'pour le classement'}<input id="name${p.i}" maxlength="20" autocomplete="off" value="${esc(store.get('name' + p.i, ''))}"></label>`).join('') + `<div class="grid2"><button class="btn pri" id="saveScore">Enregistrer</button><button class="btn" data-close>Fermer</button></div>`;
@@ -604,10 +714,20 @@ function finishSession(winner) {
   if (rp) playReplay($('replayCv'), rp);
   if (wasMode === 'challenge') $('saveScore').onclick = () => {
     const b = store.get('board', []);
-    P.forEach(p => { const nm = $('name' + p.i).value.trim() || 'Anonyme'; store.set('name' + p.i, nm); b.push({ n: nm, ex: st.ex, s: p.S.good, r: p.S.reps, d: Date.now() }); });
+    P.forEach(p => { const nm = $('name' + p.i).value.trim() || 'Anonyme'; store.set('name' + p.i, nm); b.push({ n: nm, ex: curExId(), s: p.S.good, r: p.S.reps, d: Date.now() }); });
     store.set('board', b); renderBoard(); closeModal();
   };
   else $('again').onclick = () => { closeModal(); st.phase = 'idle'; start(); };
+}
+function velText(pl) {
+  const v = pl.blockVel; if (!v?.length) return '';
+  return `Vitesse ${Math.round(v[v.length - 1])}°/s` + (v.length >= 4 ? ` (${pl.velLoss > .02 ? '−' + Math.round(pl.velLoss * 100) : '±0'} % depuis le début de la série)` : '');
+}
+function asymText(pl) {
+  const a = pl.S.asym; if (a.length < 3) return '';
+  const m = median(a), ex = exDef(); if (Math.abs(m) < ENG.asymMin) return '';
+  if (a.filter(x => Math.sign(x) === Math.sign(m) && Math.abs(x) > ENG.asymMin / 2).length < .7 * a.length) return '';   // pas assez régulier
+  return `Asymétrie : ${ex.limb === 'bras' ? 'bras' : ex.limb === 'hanche' ? 'hanche' : 'jambe'} ${m > 0 ? 'droit(e)' : 'gauche'} moins fléchi(e) d'environ ${Math.round(Math.abs(m))}°`;
 }
 function faultText(pl) { const e = Object.entries(pl.S.faults).sort((a, b) => b[1] - a[1]); return e.length ? 'À travailler : ' + e.map(([k, v]) => `${FAULT_LABEL[k] || k} ×${v}`).join(', ') : ''; }
 
@@ -709,6 +829,7 @@ function renderHUD() {
     else if (b?.kind === 'reps') main = `${pl.blockReps}<small>/${b.target}</small>`;
     else if (b?.kind === 'time') main = `${pl.blockReps}`;
     else main = `${pl.S.reps}`;
+    if (!sub && st.ex === 'auto') sub = st.autoEx ? `Auto · ${EX[st.autoEx].name}` : 'Auto · en attente du mouvement';
     if (!sub) {
       if (st.mode === 'circuit' && st.circuit && st.phase !== 'idle') sub = `${ex.name} · étape ${st.stepIdx + 1}/${st.circuit.steps.length}`;
       else if (st.mode === 'free' && !duel && st.phase !== 'idle') sub = `Série ${st.set}/${settings().sets}${st.paused ? ' · pause' : ''}`;
@@ -727,6 +848,7 @@ function renderStats() {
   $('sTempo').textContent = S.durs.length ? (S.durs.reduce((a, b) => a + b, 0) / S.durs.length).toFixed(1) + 's' : '–';
   $('repBar').innerHTML = S.list.slice(-80).map(t => `<i class="${t === 'g' ? '' : t}"></i>`).join('');
   const ft = faultText(players[0]); $('faultSum').textContent = ft ? (st.duel ? 'Gauche · ' : '') + ft : '';
+  $('velInfo').textContent = [velText(players[0]), asymText(players[0])].filter(Boolean).join(' · ');
   renderHUD();
 }
 function flash(ok) { const f = $('flash'); f.className = 'flash go' + (ok ? '' : ' badrep'); requestAnimationFrame(() => requestAnimationFrame(() => f.className = 'flash')); }
@@ -740,12 +862,13 @@ function updateButtons() {
 
 /* ============ panneau ============ */
 function selectEx(id, keep) {
-  st.ex = id; if (!keep) store.set('ex', id);
+  st.ex = id; st.autoEx = null; if (!keep) store.set('ex', id);
+  players.forEach(p => { p.rec?.reset(); p.buf = []; });
   active().forEach(p => p.resetRep());
   renderEx(); renderBoard(); renderCalInfo(); renderHUD();
 }
 function renderEx() {
-  const dis = id => (st.duel && EX[id].mode === 'match') || (st.mode === 'challenge' && ['hold', 'match'].includes(EX[id].mode));
+  const dis = id => (st.duel && ['match', 'auto'].includes(EX[id].mode)) || (st.mode === 'challenge' && ['hold', 'match', 'auto'].includes(EX[id].mode));
   $('exList').innerHTML = CATEGORIES.map(([cat, ids]) => `<h3 class="cat">${cat}</h3><div class="ex">${ids.map(id => `<button aria-pressed="${id === st.ex}" data-ex="${id}" ${dis(id) ? 'disabled' : ''}><svg viewBox="0 0 24 24">${ICON[id]}</svg>${EX[id].name}</button>`).join('')}</div>`).join('');
   $('exHint').textContent = EX[st.ex].hint;
   $('poseBox').hidden = st.ex !== 'pose';
@@ -760,7 +883,7 @@ function setMode(m) {
   st.mode = m;
   document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.mode === m));
   $('exSec').hidden = m === 'circuit'; $('circSec').hidden = m !== 'circuit';
-  if (m === 'challenge' && ['hold', 'match'].includes(EX[st.ex].mode)) selectEx('squat');
+  if (m === 'challenge' && ['hold', 'match', 'auto'].includes(EX[st.ex].mode)) selectEx('squat');
   if (m === 'circuit' && !st.circuit) st.circuit = CIRCUITS[0];
   renderEx(); renderCircuits(); updateButtons();
 }
@@ -783,7 +906,7 @@ function capturePose() {
     store.set('poses', poses); pl.poseIdx = 0; renderThumbs(); cue(`Pose ${poses.length} enregistrée`, 'ok'); beep(1000); }, 1000);
 }
 function renderBoard() {
-  const ok = !['hold', 'match'].includes(EX[st.ex].mode);
+  const ok = !['hold', 'match', 'auto'].includes(EX[st.ex].mode);
   const b = store.get('board', []).filter(r => r.ex === st.ex).sort((a, c) => c.s - a.s || c.r - a.r).slice(0, 10);
   $('board').innerHTML = !ok ? '<div><span>Défi disponible pour les exercices à répétitions</span></div>'
     : b.length ? b.map((r, i) => `<div><span>${i + 1}. ${esc(r.n)}</span><span>${r.s} propres / ${r.r}</span></div>`).join('') : `<div><span>Aucun score pour ${esc(EX[st.ex].name)}</span></div>`;
@@ -810,8 +933,8 @@ $('circList').onclick = e => { const b = e.target.closest('[data-circ]'); if (!b
 document.querySelector('.tabs').onclick = e => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); };
 $('tDuel').onchange = e => {
   stopAll(); st.duel = e.target.checked;
-  if (st.duel && EX[st.ex].mode === 'match') selectEx('squat');
-  if (ready) detector.setNumPoses(st.duel ? 2 : 1);
+  if (st.duel && ['match', 'auto'].includes(EX[st.ex].mode)) selectEx('squat');
+  if (ready) detector.setNumPoses(st.duel ? 3 : 2);
   players[1].resetSession(); renderEx(); renderStats(); renderHUD();
   cue(st.duel ? 'Duel : une personne à gauche, une à droite' : 'Mode solo', 'info', 1500);
 };
@@ -873,7 +996,20 @@ async function runBench() {
     const D = await (await fetch(`_bench/${dir}.${Q.get('replay')}.json`)).json();
     benchDims = D.dims;
     const skip = +(Q.get('skip') || 0);
-    D.frames.forEach((r, k) => { if (k >= skip) onResult(r, k / fpsB * 1000); });
+    /* test du suivi : on ajoute une autre personne (plus petite, sur le côté), placée tantôt en premier tantôt en second */
+    let I = null; if (Q.get('intrus')) I = await (await fetch(`_bench/${Q.get('intrus')}.${Q.get('replay')}.json`)).json();
+    D.frames.forEach((r, k) => {
+      if (k < skip) return;
+      if (I) {
+        const o = I.frames[k % I.frames.length];
+        if (o.landmarks.length) {
+          const mv = o.landmarks[0].map(p => ({ ...p, x: .78 + (p.x - .5) * .4, y: .55 + (p.y - .5) * .5 }));
+          const flip = (k >> 3) % 2 === 0;
+          r = { landmarks: flip ? [mv, ...r.landmarks] : [...r.landmarks, mv], worldLandmarks: flip ? [o.worldLandmarks[0], ...r.worldLandmarks] : [...r.worldLandmarks, o.worldLandmarks[0]] };
+        }
+      }
+      onResult(r, k / fpsB * 1000);
+    });
   } else {
     const dump = [];
     const warm = +(Q.get('warm') || 0);   // démarrage du modèle, comme pendant le placement et le compte à rebours
@@ -893,7 +1029,7 @@ async function runBench() {
     window.__dump = { dims: benchDims, frames: dump };
   }
   const S = players[0].S;
-  window.__bench = { reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[st.ex] || null, where: detector.where, delegate: detector.delegate };
+  window.__bench = { reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[curExId()] || null, autoEx: st.autoEx || null, vel: players[0].S.vel, asym: players[0].S.asym, where: detector.where, delegate: detector.delegate };
 }
 
 /* ============ init ============ */

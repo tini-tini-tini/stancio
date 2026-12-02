@@ -1,8 +1,8 @@
 /* Stancio · service worker : l'app démarre et fonctionne hors connexion.
    - Fichiers de l'app : réseau d'abord (pour recevoir les mises à jour), cache en secours.
    - MediaPipe (wasm, bibliothèque) et modèles : cache d'abord, car ils ne changent jamais pour une version donnée. */
-const VERSION = 'stancio-v3';
-const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/detector.js', 'js/exercises.js', 'pose-worker.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+const VERSION = 'stancio-v4';
+const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/detector.js', 'js/exercises.js', 'js/recognize.js', 'pose-worker.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 const IMMUTABLE = [/^https:\/\/cdn\.jsdelivr\.net\/npm\/@mediapipe\//, /^https:\/\/storage\.googleapis\.com\/mediapipe-models\//, /^https:\/\/fonts\.(googleapis|gstatic)\.com\//];
 
 self.addEventListener('install', e => {

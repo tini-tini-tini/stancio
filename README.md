@@ -12,6 +12,12 @@ Web app (installable, hors ligne) qui compte les répétitions et corrige la pos
 - **Replay** au ralenti de la répétition la moins propre en fin de séance.
 - Coaching vocal en français, historique exportable en CSV.
 
+## Reconnaissance, suivi, vitesse
+- **Mode Auto** : l'exercice est reconnu en ~3 s (posture couchée/debout/sur le dos, amplitude de chaque articulation, déplacement des épaules), puis les répétitions faites pendant la reconnaissance sont rattrapées. Changement d'exercice automatique si un autre mouvement s'installe. Reconnaissance correcte sur 23 vidéos sur 24 ; comptage en mode Auto identique au mode manuel.
+- **Verrouillage de la personne** : jusqu'à 2 personnes détectées en solo (3 en duel) ; on suit celle qui reste au même endroit avec la même taille, on ignore les autres, on bascule seulement vers quelqu'un de nettement plus grand et centré, jamais pendant une répétition. Avec une autre personne en mouvement dans le champ, le comptage reste à son niveau sans intrus (88 % exacts, contre 17 % sans verrou).
+- **Vitesse et fatigue** : vitesse de la poussée mesurée entre 20 % et 80 % de l'amplitude (interpolée entre les images), perte de vitesse des 2 dernières répétitions par rapport aux 2 premières ; conseils vocaux à −30 % et −45 % pour les exercices de renforcement, à partir de la 5ᵉ répétition.
+- **Asymétrie gauche/droite** : signalée seulement caméra de face, écart ≥ 15° et régulier.
+
 ## Performance
 - Détection dans un **Web Worker** (l'affichage reste fluide), repli automatique sur le fil principal (Safari).
 - Images réduites à 512 px avant analyse, une seule image en cours de traitement à la fois.
@@ -24,6 +30,7 @@ index.html            interface
 css/app.css           styles
 js/app.js             moteur (joueurs, calibration, blocs, rendu)
 js/exercises.js       exercices, catégories, circuits (déclaratifs)
+js/recognize.js       reconnaissance automatique de l'exercice
 js/detector.js        détecteur (worker ou fil principal)
 pose-worker.js        worker MediaPipe
 sw.js                 service worker (hors ligne)
