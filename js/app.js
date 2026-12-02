@@ -15,6 +15,8 @@ const store = {
 };
 const median = a => { const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
 const COL = ['#ff5c39', '#3aa0ff'];
+const ENG = { oeMin: 1.2, oeBetaN: 6, oeBetaW: 3, confirm: 2, partialMin: .5, minVis: .55, ang: 'blend', tilt: 1, front: 1, biGap: .15, pIn: .35, pOut: .2, latch: 1500 };
+for (const k of Object.keys(ENG)) if (Q.has('e_' + k)) ENG[k] = isNaN(+Q.get('e_' + k)) ? Q.get('e_' + k) : +Q.get('e_' + k);
 const PNAME = ['Gauche', 'Droite'];
 const video = $('video'), cv = $('cv'), g = cv.getContext('2d');
 let benchDims = null;
@@ -35,18 +37,36 @@ function makeCtx(pl, ex) {
   const vis = i => n[i].visibility ?? 1;
   const sideVis = s => { const js = ex.joints?.[s] || []; return js.length ? js.reduce((t, i) => t + vis(i), 0) / js.length : 1; };
   const vL = sideVis('l'), vR = sideVis('r');
-  const both = Math.min(vL, vR) > .7, best = vL >= vR ? 'l' : 'r';
-  const A = (a, b, c) => ang(w[a], w[b], w[c]);
+  const both = Math.min(vL, vR) > .7 && Math.abs(vL - vR) < ENG.biGap, best = vL >= vR ? 'l' : 'r';
   const px = p => ({ x: p.x * vw, y: p.y * vh });
   const shW = Math.abs(n[11].x - n[12].x) * vw;
   const torso = (() => { const a = px(mid(n[11], n[12])), b = px(mid(n[23], n[24])); return Math.hypot(a.x - b.x, a.y - b.y) || 1; })();
   const ratio = shW / torso;
+  /* Angles : la profondeur estimée (z) est la mesure la plus bruitée. Quand le mouvement se fait
+     dans le plan de l'image (profil pour un mouvement sagittal, face pour un mouvement frontal),
+     l'angle mesuré à plat sur l'image est plus fiable ; sinon on garde l'angle 3D. Mélange progressif. */
+  const A3 = (a, b, c) => ang(w[a], w[b], w[c]);
+  const P2 = i => ({ x: n[i].x * vw, y: n[i].y * vh, z: 0 });
+  const A2 = (a, b, c) => ang(P2(a), P2(b), P2(c));
+  const sideness = clamp((.42 - ratio) / .17, 0, 1);
+  const w2 = ENG.ang === '3d' ? 0 : (ex.plane === 'front' ? 1 - sideness : sideness);
+  const A = (a, b, cc) => w2 <= .01 ? A3(a, b, cc) : w2 >= .99 ? A2(a, b, cc) : w2 * A2(a, b, cc) + (1 - w2) * A3(a, b, cc);
   const c = {
-    w, n, A, vis, both, best, visible: Math.max(vL, vR), ratio,
+    w, n, A, A3, A2, vis, both, best, visible: Math.max(vL, vR), ratio,
     view: ratio > .42 ? 'front' : ratio < .3 ? 'side' : 'three',
     bi: f => both ? (f(SIDE.l) + f(SIDE.r)) / 2 : f(SIDE[best]),
     each: f => [f(SIDE.l), f(SIDE.r)],
     lean() { const sh = mid(w[11], w[12]), hp = mid(w[23], w[24]); return ang({ x: hp.x, y: hp.y - 1, z: hp.z }, hp, sh); },
+    /* inclinaison du buste par rapport à la posture de repos de la personne : neutralise l'inclinaison de la caméra */
+    leanRel() { const l = c.lean(); return pl.leanBase == null || ENG.tilt === 0 ? l : Math.max(0, l - pl.leanBase); },
+    /* allongé face au sol : de profil (corps horizontal) ou de face (bassin caché juste derrière les épaules) */
+    prone() {
+      if (c.horizontal()) return true;
+      const sh = mid(n[11], n[12]), hp = mid(n[23], n[24]), wr = mid(n[15], n[16]);
+      if (ENG.front !== 0 && c.view === 'front' && Math.abs(hp.y - sh.y) * vh < .6 * shW && n[15].y > sh.y && n[16].y > sh.y) return true;
+      return ENG.front !== 0 && wr.y > sh.y && (hp.y - sh.y) < .45 * (wr.y - sh.y);   // bras tendus sous les épaules, bassin à hauteur d'épaules
+    },
+    kneesUp() { const S = SIDE[best]; return n[S.k].y < n[S.h].y - .02; },
     horizontal() { const S = SIDE[best], a = px(n[S.s]), b = px(n[S.a]); return Math.abs(a.y - b.y) < Math.abs(a.x - b.x) * .62; },
     standing() { const S = SIDE[best]; return !c.horizontal() && n[S.h].y < n[S.k].y && A(S.s, S.h, S.k) > 145 && A(S.h, S.k, S.a) > 145; },
     lying() { const S = SIDE[best], h = px(n[S.h]), a = px(n[S.a]), k = px(n[S.k]); const leg = Math.hypot(h.x - k.x, h.y - k.y) + Math.hypot(k.x - a.x, k.y - a.y); return Math.abs(h.y - a.y) < .35 * leg; },
@@ -66,7 +86,7 @@ class Player {
     this.base = { reps: 0, good: 0, hold: 0 }; this.replays = []; this.steps = [];
     this.poseIdx = 0; this.poseHold = 0; this.resetRep();
   }
-  resetRep() { this.rep = newRep(); this.alt = [newRep(), newRep()]; this.seq = { s: 0, t0: 0, upT: 0, frames: [], faults: new Set(), jump: false }; this.bad = {}; this.hl = new Set(); this.viewBad = 0; this.p = 0; this.labels = []; this.match = null; }
+  resetRep() { this.leanBase = null; this.rep = newRep(); this.alt = [newRep(), newRep()]; this.seq = { s: 0, t0: 0, upT: 0, frames: [], faults: new Set(), jump: false }; this.bad = {}; this.hl = new Set(); this.viewBad = 0; this.p = 0; this.labels = []; this.match = null; }
   mark() { this.base = { reps: this.S.reps, good: this.S.good, hold: this.S.hold }; }
   get blockReps() { return this.S.reps - this.base.reps; }
   get blockGood() { return this.S.good - this.base.good; }
@@ -173,21 +193,31 @@ function frame() {
   if (document.hidden || (!video.srcObject && !video.src)) return;
   if (ready && video.readyState >= 2 && video.currentTime !== lastVT) {
     lastVT = video.currentTime;
-    detector.push(video, performance.now(), r => onResult(r, performance.now()));
+    const tA = mediaNow();
+    detector.push(video, performance.now(), r => onResult(r, tA));
   }
   cueTick(performance.now()); schedule();
 }
 setInterval(() => { adaptModel(); }, 1000);
 
+/* Temps d'analyse : horloge de la caméra en direct, temps de la vidéo pour un fichier
+   (le tempo reste juste même si des images sont sautées ou si le décodage ralentit). */
+let mediaLoop = 0, lastMT = 0;
+function mediaNow() {
+  if (video.srcObject) return performance.now();
+  const t = video.currentTime; if (t + .05 < lastMT) mediaLoop += lastMT; lastMT = t;
+  return (mediaLoop + t) * 1000;
+}
 function onResult(r, now) {
-  if (lastRes) fps = fps * .85 + (1000 / Math.max(1, now - lastRes)) * .15;
-  lastRes = now;
+  const wall = BENCH ? now : performance.now();
+  if (lastRes) fps = fps * .85 + (1000 / Math.max(1, wall - lastRes)) * .15;
+  lastRes = wall;
   const dt = lastNow ? Math.min(.25, (now - lastNow) / 1000) : 0; lastNow = now;
   const found = (r.landmarks || []).map((n, k) => ({ n, w: r.worldLandmarks[k] }));
   assign(found, now);
   for (const pl of active()) {
-    if (pl.raw) { smooth(pl, pl.raw.w, pl.raw.n); pl.lastSeen = now; analyse(pl, now, dt); }
-    else if (now - pl.lastSeen > 400) { pl.sm = null; pl.hl = new Set(); pl.labels = []; }
+    if (pl.raw) { smooth(pl, pl.raw.w, pl.raw.n, now / 1000); pl.lastSeen = now; analyse(pl, now, dt); }
+    else if (now - pl.lastSeen > 400) { pl.sm = null; pl.oe = null; pl.hl = new Set(); pl.labels = []; }
   }
   if (st.phase === 'placing') placingTick(now);
   renderHUD(); draw();
@@ -206,11 +236,26 @@ function assign(found) {
   }
 }
 /* lissage adaptatif : stable à l'arrêt, réactif quand ça bouge vite */
-function smooth(pl, w, n) {
-  if (!pl.sm) { pl.sm = { w: w.map(p => ({ ...p })), n: n.map(p => ({ ...p })) }; return; }
-  const k = (a, b) => { for (let i = 0; i < a.length; i++) { const d = Math.hypot(b[i].x - a[i].x, b[i].y - a[i].y); const al = clamp(.4 + d * 18, .4, .92);
-    a[i].x += (b[i].x - a[i].x) * al; a[i].y += (b[i].y - a[i].y) * al; a[i].z += (b[i].z - a[i].z) * al; a[i].visibility = b[i].visibility; } };
-  k(pl.sm.n, n); k(pl.sm.w, w);
+/* Filtre One Euro (Casiez et al., 2012) : lisse fortement à l'arrêt, suit sans retard quand ça bouge vite. */
+class OneEuro {
+  constructor(minCut, beta, dCut = 1) { this.minCut = minCut; this.beta = beta; this.dCut = dCut; this.x = null; this.dx = 0; this.t = 0; }
+  f(v, t) {
+    if (this.x == null) { this.x = v; this.t = t; return v; }
+    const dt = Math.max(1e-3, t - this.t); this.t = t;
+    const a = cut => 1 / (1 + 1 / (2 * Math.PI * cut * dt));
+    this.dx += a(this.dCut) * ((v - this.x) / dt - this.dx);
+    this.x += a(this.minCut + this.beta * Math.abs(this.dx)) * (v - this.x);
+    return this.x;
+  }
+}
+function smooth(pl, w, n, tSec) {
+  if (!pl.sm || !pl.oe) {
+    pl.sm = { w: w.map(p => ({ ...p })), n: n.map(p => ({ ...p })) };
+    pl.oe = { n: n.map(() => [0, 1, 2].map(() => new OneEuro(ENG.oeMin, ENG.oeBetaN))), w: w.map(() => [0, 1, 2].map(() => new OneEuro(ENG.oeMin, ENG.oeBetaW))) };
+  }
+  const k = (dst, src, F) => { for (let i = 0; i < dst.length; i++) { const f = F[i], q = src[i];
+    dst[i].x = f[0].f(q.x, tSec); dst[i].y = f[1].f(q.y, tSec); dst[i].z = f[2].f(q.z || 0, tSec); dst[i].visibility = q.visibility; } };
+  k(pl.sm.n, n, pl.oe.n); k(pl.sm.w, w, pl.oe.w);
 }
 
 /* ============ calibration personnelle ============ */
@@ -228,7 +273,8 @@ function addCalSample(pl, ex, vRest, vPeak) {
   if (range < .5 * Math.abs(ex.peak - ex.rest)) return;
   cal.samples.push({ r: vRest, k: vPeak });
   if (cal.samples.length < 2) return;
-  const r = median(cal.samples.map(s => s.r)), k = median(cal.samples.map(s => s.k)), rg = Math.abs(k - r);
+  const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
+  const r = avg(cal.samples.map(s => s.r)), k = avg(cal.samples.map(s => s.k)), rg = Math.abs(k - r);
   const uPeak = clamp(dir * (k - dir * .15 * rg), dir * ex.peak - ex.calTol, dir * ex.peak + 5);
   const uRest = clamp(dir * (r + dir * .05 * rg), dir * ex.rest - 25, dir * ex.rest + 25);
   Object.assign(cal, { rest: dir * uRest, peak: dir * uPeak, done: true, obsR: r, obsK: k });
@@ -259,11 +305,13 @@ function analyse(pl, now, dt) {
   if (mode === 'match') return analyseMatch(pl, c, now, dt, run);
   if (mode === 'hold') return analyseHold(pl, c, ex, dt, run);
   if (mode === 'seq') return analyseSeq(pl, c, ex, now, run);
-  const gate = ex.gate?.(c);
-  if (gate) { pl.p = 0; if (run) cue(gate, 'info', 900, pl); return; }
+  let gate = ex.gate?.(c);
+  if (!gate) pl.gateOkT = now; else if (pl.gateOkT && now - pl.gateOkT < ENG.latch) gate = null;
+  if (gate) { pl.p = 0; if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), null, 0, 0, +c.ratio.toFixed(2)]); if (run) cue(gate, 'info', 900, pl); return; }
   if (mode === 'alt') return analyseAlt(pl, c, ex, now, run);
   analyseReps(pl, c, ex, now, run);
 }
+const TRIP = { squat: [24, 26, 28], pushup: [12, 14, 16], situp: [12, 24, 26], pullup: [12, 14, 16], curl: [12, 14, 16], press: [12, 14, 16], jacks: [24, 12, 16] };
 const TRI = { 25: [23, 25, 27], 26: [24, 26, 28], 23: [11, 23, 25], 24: [12, 24, 26], 11: [23, 11, 15], 12: [24, 12, 16] };
 function addLabels(pl, c, ex) {
   if (!$('tAngles').checked) return;
@@ -285,9 +333,12 @@ function stepMachine(pl, R, v, th, ex, c, now, run) {
   const dir = Math.sign(ex.peak - ex.rest);
   const p = (v - th.rest) / (th.peak - th.rest); R.p = p;
   if (!run) return;
+  if (c.visible < ENG.minVis) return;               // articulations clés mal vues : on ne décide rien sur cette image
+  R.up = p > ENG.pIn ? (R.up || 0) + 1 : 0;         // confirmation sur plusieurs images consécutives
+  R.dn = p < ENG.pOut ? (R.dn || 0) + 1 : 0;
   if (R.phase === 'rest') {
-    if (p < .12) { R.tLeave = now; if (R.restExt == null || dir * v < dir * R.restExt) R.restExt = v; }
-    if (p > .3) Object.assign(R, { phase: 'move', t0: R.tLeave || now, max: p, tPeak: 0, hold: 0, lastT: now, faults: new Set(), frames: [], vRest: R.restExt ?? th.rest, vPeak: v, full: false });
+    if (p < ENG.pOut) { R.tLeave = now; if (R.restExt == null || dir * v < dir * R.restExt) R.restExt = v; }
+    if (R.up >= ENG.confirm) Object.assign(R, { phase: 'move', t0: R.tLeave || now, max: p, tPeak: 0, hold: 0, lastT: now, faults: new Set(), frames: [], vRest: R.restExt ?? th.rest, vPeak: v, full: false });
   } else {
     R.max = Math.max(R.max, p);
     if (dir * v > dir * R.vPeak) R.vPeak = v;
@@ -295,7 +346,7 @@ function stepMachine(pl, R, v, th, ex, c, now, run) {
     if (p >= .9) { R.tPeak ||= now; R.hold += (now - R.lastT) / 1000; }
     R.lastT = now;
     if (R.frames.length < 240) R.frames.push(snap(pl));
-    if (p < .12) finishRep(pl, R, ex, now);
+    if (R.dn >= ENG.confirm) finishRep(pl, R, ex, now);
     else if (now - R.t0 > 10000) { R.phase = 'rest'; R.restExt = null; }
   }
 }
@@ -304,6 +355,7 @@ function finishRep(pl, R, ex, now) {
   R.phase = 'rest'; R.tLeave = now; const vRest = R.vRest, vPeak = R.vPeak; R.restExt = null;
   if (R.max >= .6) addCalSample(pl, ex, vRest, vPeak);
   const reached = R.max >= .9 && (!ex.fullCheck || R.full);
+  if (!reached && R.max < ENG.partialMin) return;   // simple agitation, pas une tentative de répétition
   if (!reached) {
     pl.S.partial++; pl.S.list.push('p');
     pl.replays.push({ frames: R.frames, faults: ['partial'], partial: true, ex: st.ex, dur });
@@ -329,13 +381,18 @@ function countRep(pl, faults, dur, frames) {
   if (DEBUG) dbg.reps.push({ t: dur, clean, faults: [...faults] });
   renderStats(); checkBlock(pl);
 }
+function updateLeanBase(pl, c, atRest) {
+  if (!atRest || c.horizontal()) return;
+  const l = c.lean(); pl.leanBase = pl.leanBase == null ? l : pl.leanBase * .96 + l * .04;
+}
 function analyseReps(pl, c, ex, now, run) {
   const th = thresholds(pl, ex), v = ex.metric(c);
+  updateLeanBase(pl, c, pl.rep.phase === 'rest' && pl.rep.p < .12);
   stepMachine(pl, pl.rep, v, th, ex, c, now, run);
   pl.p = pl.rep.p;
   runChecks(pl, c, ex, pl.rep.phase === 'rest' ? Math.min(pl.p, .2) : pl.p, run, pl.rep);
   addLabels(pl, c, ex);
-  if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), +v.toFixed(1), +pl.p.toFixed(2), pl.rep.phase === 'move' ? 1 : 0]);
+  if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), +v.toFixed(1), +pl.p.toFixed(2), pl.rep.phase === 'move' ? 1 : 0, +c.ratio.toFixed(2), +c.A3(...TRIP[st.ex] || [11, 13, 15]).toFixed(1), +c.A2(...TRIP[st.ex] || [11, 13, 15]).toFixed(1), +c.visible.toFixed(2)]);
 }
 function analyseAlt(pl, c, ex, now, run) {
   const th = thresholds(pl, ex), vals = ex.metricLR(c), ids = [SIDE.l.k, SIDE.r.k];
@@ -806,15 +863,26 @@ async function runBench() {
   $('setReps').value = 999; $('setSets').value = 1;
   if (Q.get('calib') === '0') $('tCalib').checked = false;
   selectEx(Q.get('ex') || 'squat', true);
-  await loadModel(Q.get('model') || 'lite');
+  if (!Q.get('replay')) await loadModel(Q.get('model') || 'lite');
   $('startOv').hidden = true;
   st.block = { kind: 'reps', target: 999 }; st.phase = 'run'; players[0].mark();
   const dir = Q.get('frames'), n = +Q.get('n'), fpsB = +(Q.get('fps') || 15);
-  for (let k = 1; k <= n; k++) {
-    const blob = await (await fetch(`_bench/${dir}/${String(k).padStart(4, '0')}.jpg`)).blob();
-    const bmp = await createImageBitmap(blob); benchDims = [bmp.width, bmp.height];
-    const t = (k - 1) / fpsB;
-    await new Promise(res => { const go = () => { if (!detector.push(bmp, t * 1000, r => { onResult(r, t * 1000); res(); })) setTimeout(go, 5); }; go(); });
+  if (Q.get('replay')) {
+    const D = await (await fetch(`_bench/${dir}.${Q.get('replay')}.json`)).json();
+    benchDims = D.dims;
+    D.frames.forEach((r, k) => onResult(r, k / fpsB * 1000));
+  } else {
+    const dump = [];
+    for (let k = 1; k <= n; k++) {
+      const blob = await (await fetch(`_bench/${dir}/${String(k).padStart(4, '0')}.jpg`)).blob();
+      const bmp = await createImageBitmap(blob); benchDims = [bmp.width, bmp.height];
+      const t = (k - 1) / fpsB;
+      await new Promise(res => { const go = () => { if (!detector.push(bmp, t * 1000, r => {
+        const R = (a, d) => (a || []).map(p => p.map(q => ({ x: +q.x.toFixed(d), y: +q.y.toFixed(d), z: +q.z.toFixed(d), visibility: +(q.visibility ?? 0).toFixed(3) })));
+        dump.push({ landmarks: R(r.landmarks, 4), worldLandmarks: R(r.worldLandmarks, 4) });
+        onResult(r, t * 1000); res(); })) setTimeout(go, 5); }; go(); });
+    }
+    window.__dump = { dims: benchDims, frames: dump };
   }
   const S = players[0].S;
   window.__bench = { reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[st.ex] || null, where: detector.where, delegate: detector.delegate };

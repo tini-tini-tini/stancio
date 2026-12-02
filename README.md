@@ -39,5 +39,21 @@ monExo: { name: '…', view: 'side', full: true, hint: '…',
   checks: [{ id: 'x', msg: '…', from: .5, hl: [25, 26], bad: c => … }] }
 ```
 
+## Moteur
+- **Lissage One Euro** des points du corps (−30 % de tremblement des angles).
+- **Angles adaptés à la vue** : mesure dans le plan de l'image quand le mouvement s'y déroule (profil pour un mouvement sagittal, face pour un mouvement frontal), 3D sinon, avec un mélange progressif.
+- **Inclinaison de la caméra neutralisée** : les contrôles « buste penché » ou « dos cambré » sont mesurés par rapport à la posture de repos de la personne.
+- **Transitions confirmées** sur plusieurs images, zone de repos tolérante (hystérésis), agitation ignorée, images mal vues écartées.
+- **Temps de la vidéo** pour le tempo (fichiers), horloge de la caméra en direct.
+- **Pompes et abdos filmés de face** pris en charge ; côté le mieux vu privilégié quand l'autre bras ou l'autre jambe est masqué.
+- Réglages regroupés dans `ENG` (js/app.js), surchargeables par l'URL pour les tests (`?e_confirm=3`, etc.).
+
 ## Validation
-Seuils réglés sur de vraies vidéos (squats 5/5, abdos 6/6, tractions 20/21, pompes 12 sur une vidéo multi-angles), via un banc de test qui rejoue les images une à une (`?bench=1`).
+Banc de test sur 24 vidéos réelles de squats, pompes (profil, face, trois-quarts), abdos, tractions, développé épaules, jumping jacks et curls, comptées à la main. Les points du corps sont enregistrés une fois, puis le moteur est rejoué hors ligne (`?bench=1&replay=lite`).
+
+| Modèle « lite » | Exact | À ±1 rép. | Erreur moyenne |
+|---|---|---|---|
+| Moteur initial | 71 % | 79 % | 1,58 rép. |
+| Moteur actuel | **88 %** | **96 %** | **0,33 rép.** |
+
+Limite connue : caméra trop proche (la personne remplit l'image, bassin invisible), signalée par le guide de placement.
