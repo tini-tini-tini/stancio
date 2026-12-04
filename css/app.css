@@ -116,3 +116,13 @@ details summary{cursor:pointer;color:var(--mute);font-size:13px}
 .segrow label{display:inline-flex;gap:4px;align-items:center}
 .recbox{margin-top:12px;padding:10px;border-radius:12px;background:#ffffff0d}
 .recbox h4{margin:0 0 4px}
+
+.chalsteps{display:flex;flex-direction:column;gap:6px;margin:10px 0;max-height:40vh;overflow:auto}
+.chalrow{display:flex;gap:6px;align-items:center}
+.chalrow select{flex:1;min-width:0}
+.chalrow select,.chalrow input{background:#0005;border:1px solid #ffffff22;border-radius:8px;color:inherit;padding:6px;font:inherit}
+.chalrow input{width:64px}
+.chalrow .cd{padding:4px 10px}
+.warn{color:#ffb347}
+.timer small{font-size:.5em;vertical-align:middle;margin-left:6px}
+.timer small.ahead{color:#3ddc84}.timer small.behind{color:#ff6b6b}

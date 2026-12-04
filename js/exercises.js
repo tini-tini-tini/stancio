@@ -14,6 +14,7 @@ export const ICON = {
   deadlift: '<circle cx="5" cy="7" r="2"/><path d="M7 8l7 3 1 10M14 11l-2 10M9 9l-1 7M4 16h8"/>',
   bridge: '<circle cx="4" cy="17" r="2"/><path d="M6 17l7-4 4 1 2 5M3 20h18"/>',
   pushup: '<circle cx="5" cy="9" r="2"/><path d="M7 10l14 4M9 11l-1 5M21 14v2"/>',
+  pike: '<circle cx="6" cy="15" r="2"/><path d="M7 17l6-11 7 13M7 17l-1 3M3 21h18"/>',
   pullup: '<path d="M3 3h18"/><circle cx="12" cy="7" r="2"/><path d="M8 3l1 5 3 1 3-1 1-5M12 9v6l-2 6M12 15l2 6"/>',
   dips: '<path d="M4 12h5M15 12h5"/><circle cx="12" cy="5" r="2"/><path d="M9 12l1-4h4l1 4M12 8v7l-3 6M12 15l3 6"/>',
   press: '<circle cx="12" cy="7" r="2"/><path d="M12 9v6l-2 6M12 15l2 6M9 3l-2 6 5 1 5-1-2-6M6 3h12"/>',
@@ -33,7 +34,7 @@ export const ICON = {
 
 export const CATEGORIES = [
   ['Jambes', ['squat', 'lunge', 'wallsit', 'deadlift', 'bridge']],
-  ['Haut du corps', ['pushup', 'pullup', 'dips', 'press', 'curl']],
+  ['Haut du corps', ['pushup', 'pike', 'pullup', 'dips', 'press', 'curl']],
   ['Abdos & gainage', ['situp', 'plank', 'climbers']],
   ['Cardio', ['jacks', 'burpees', 'highknees']],
   ['Libre', ['auto', 'univ', 'pose']]
@@ -83,6 +84,11 @@ export const EX = {
       { id: 'sag', msg: 'Hanches trop basses : serre les abdos', from: 0, hl: [23, 24], bad: c => c.view !== 'front' && c.bi(s => c.A(s.s, s.h, s.a)) < 158 && c.hipOffset() < 0 },
       { id: 'pike', msg: 'Hanches trop hautes : aligne ton corps', from: 0, hl: [23, 24], bad: c => c.view !== 'front' && c.bi(s => c.A(s.s, s.h, s.a)) < 158 && c.hipOffset() > 0 }
     ] },
+  pike: { vbt: true, conc: 'back', limb: 'bras', side: (c, s) => c.A(s.s, s.e, s.w), name: 'Pompes piquées', view: 'side', full: false, hint: 'De profil, corps en V inversé, mains et pieds au sol.',
+    joints: { l: [11, 13, 15, 23, 27], r: [12, 14, 16, 24, 28] }, rest: 155, peak: 100, minDur: .8, calTol: 12,
+    partial: 'Descends la tête jusqu’à presque toucher le sol',
+    gate: c => { const S = SIDE[c.best]; return c.n[S.w].y > c.n[S.s].y && c.n[S.h].y < c.n[S.s].y - .02 ? null : 'Mains au sol, hanches hautes (V inversé)'; },
+    metric: c => c.bi(s => c.A(s.s, s.e, s.w)), label: s => s.e, checks: [] },
   pullup: { vbt: true, conc: 'out', limb: 'bras', side: (c, s) => c.A(s.s, s.e, s.w), name: 'Tractions', plane: 'front', view: 'any', full: false, hint: 'De face ou de dos, bras et tête visibles.',
     joints: { l: [11, 13, 15], r: [12, 14, 16] }, rest: 150, peak: 85, minDur: .7, calTol: 10,
     partial: 'Monte le menton au-dessus de la barre',
@@ -163,6 +169,12 @@ export const FAULT_LABEL = { shape: 'forme différente du modèle', lean: 'buste
   kip: 'balancement', feet: 'pieds décollés', jump: 'saut final', high: 'trop haut', low: 'trop bas', partial: 'amplitude' };
 
 /* Circuits : étapes à répétitions (reps) ou au temps (secs). Repos entre les étapes. */
+/* Défis : circuit « pour le temps », seules les répétitions propres comptent. rest = récupération après l'étape. */
+export const CHALLENGES = [
+  { id: 'demo-commando', chal: true, name: 'Défi Commando', by: 'Coach Stancio', demo: true,
+    steps: [{ ex: 'pushup', reps: 20, rest: 30 }, { ex: 'squat', reps: 20, rest: 30 }, { ex: 'pike', reps: 10, rest: 30 }, { ex: 'burpees', reps: 15, rest: 0 }],
+    rec: { who: 'Coach Stancio', t: 236, sp: [38, 86, 128, 236], nr: 2 } }
+];
 export const CIRCUITS = [
   { id: 'decouverte', name: 'Découverte', dur: '≈ 6 min', rest: 20,
     steps: [{ ex: 'squat', reps: 10 }, { ex: 'pushup', reps: 8 }, { ex: 'jacks', reps: 20 }, { ex: 'plank', secs: 30 }, { ex: 'lunge', reps: 10 }, { ex: 'bridge', reps: 12 }] },

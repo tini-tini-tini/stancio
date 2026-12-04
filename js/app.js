@@ -1,5 +1,5 @@
 import { Detector } from './detector.js';
-import { EX, SIDE, ICON, CATEGORIES, CIRCUITS, FAULT_LABEL, MATCH_ANGLES, MATCH_HL } from './exercises.js';
+import { EX, SIDE, ICON, CATEGORIES, CIRCUITS, CHALLENGES, FAULT_LABEL, MATCH_ANGLES, MATCH_HL } from './exercises.js';
 import { frameFeatures, Recognizer } from './recognize.js';
 import { motionVector, UniversalCounter } from './universal.js';
 import { learn, compare, DIM_NAMES } from './custom.js';
@@ -690,11 +690,12 @@ function beginBlock() {
   st.block = blockFor(step);
   active().forEach(p => { p.mark(); p.resetRep(); });
   if (st.block.kind === 'time') { st.block.end = performance.now() + st.block.secs * 1000; }
+  st.blockT0 = lastNow;   // temps de la caméra ou de la vidéo : un défi filmé puis analysé garde le bon chrono
   st.phase = 'run'; st.paused = false; renderHUD(); updateButtons();
 }
 function checkBlock(pl) {
   const b = st.block; if (!b || st.phase !== 'run') return;
-  if (b.kind === 'reps' && pl.blockReps >= b.target) endBlock(pl);
+  if (b.kind === 'reps' && (st.circuit?.chal && st.mode === 'circuit' ? pl.blockGood : pl.blockReps) >= b.target) endBlock(pl);
   if (b.kind === 'hold' && pl.blockHold >= b.target) endBlock(pl);
 }
 setInterval(() => {
@@ -704,8 +705,110 @@ setInterval(() => {
     $('timer').hidden = false; $('timer').textContent = Math.max(0, left) + ' s';
     if (left <= 3 && left > 0 && left !== b.lastBeep) { b.lastBeep = left; beep(700, .06); }
     if (left <= 0) endBlock(null);
+  } else if (isChal() && (st.phase === 'run' || st.phase === 'rest' || st.phase === 'between')) {
+    // défi : chrono de travail (sans les récupérations imposées) et écart avec la référence
+    const t = workNow(), d = chalDelta();
+    $('timer').hidden = false; $('timer').innerHTML = fmtT(t) + (d == null ? '' : ` <small class="${d <= 0 ? 'ahead' : 'behind'}">${d <= 0 ? '−' : '+'}${Math.abs(d).toFixed(0)} s</small>`);
   } else if (st.phase !== 'rest') $('timer').hidden = true;
 }, 200);
+/* ============ défis ============ */
+const isChal = () => st.mode === 'circuit' && !!st.circuit?.chal;
+const fmtT = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+const prevSplit = () => st.splits?.length ? st.splits[st.splits.length - 1] : 0;
+function workNow() { const run = st.phase === 'run' && st.blockT0 ? ((st.paused ? st.pauseT : lastNow) - st.blockT0) / 1000 : 0; return prevSplit() + run; }
+/* écart (s) avec la référence au même point du défi : négatif = en avance */
+function chalDelta() {
+  const R = st.circuit?.rec; if (!R?.sp?.length || st.phase !== 'run') return null;
+  const k = st.stepIdx, step = st.circuit.steps[k], a = k ? R.sp[k - 1] : 0, b = R.sp[k]; if (b == null) return null;
+  const done = step.reps ? Math.min(players[0].blockGood, step.reps) / step.reps : Math.min(players[0].blockHold, step.secs) / step.secs;
+  return workNow() - (a + (b - a) * done);
+}
+const chalRef = c => c.rec ? `${fmtT(c.rec.t)} par ${c.rec.who}` : 'pas encore de temps de référence';
+function chalStepText(st1) { return `${EX[st1.ex]?.name || st1.ex} ${st1.reps ? '×' + st1.reps : st1.secs + ' s'}`; }
+/* lien partageable : tout le défi (et le temps à battre) tient dans l'adresse */
+const b64e = str => btoa(String.fromCharCode(...new TextEncoder().encode(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64d = str => new TextDecoder().decode(Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)));
+function chalId(c) { let h = 2166136261; for (const ch of JSON.stringify([c.name, c.by, c.steps.map(x => [x.ex, x.reps || 0, x.secs || 0, x.rest || 0])])) h = Math.imul(h ^ ch.charCodeAt(0), 16777619); return 'c' + (h >>> 0).toString(36); }
+function chalEncode(c) { return b64e(JSON.stringify({ v: 1, n: c.name, b: c.by, s: c.steps.map(x => [x.ex, x.reps || 0, x.secs || 0, x.rest || 0]), r: c.rec ? [c.rec.who, c.rec.t, c.rec.sp, c.rec.nr || 0] : null })); }
+function chalDecode(str) {
+  const o = JSON.parse(b64d(str)); if (o.v !== 1 || !Array.isArray(o.s) || !o.s.length || o.s.length > 30) throw new Error('défi illisible');
+  const steps = o.s.filter(x => EX[x[0]] && !EX[x[0]].mode?.match(/auto|match|form|univ/)).map(([ex, reps, secs, rest]) => ({ ex, ...(reps ? { reps: clamp(+reps, 1, 1000) } : { secs: clamp(+secs, 5, 3600) }), rest: clamp(+rest || 0, 0, 600) }));
+  const c = { chal: true, name: String(o.n || 'Défi').slice(0, 40), by: String(o.b || '').slice(0, 30), steps };
+  if (Array.isArray(o.r) && +o.r[1] > 0) c.rec = { who: String(o.r[0] || '').slice(0, 30), t: +o.r[1], sp: (o.r[2] || []).map(Number).slice(0, steps.length), nr: +o.r[3] || 0 };
+  c.id = chalId(c); return c;
+}
+const chalLink = c => `${location.origin}${location.pathname}?defi=${chalEncode(c)}`;
+async function shareLink(url, text) {
+  if (isMobile && navigator.share) { try { await navigator.share({ title: 'Stancio', text, url }); return; } catch {} }
+  try { await navigator.clipboard.writeText(url); cue('Lien copié', 'ok', 1400); } catch { prompt('Copie ce lien :', url); }
+}
+let myChals = store.get('challenges', []);
+CHALLENGES.forEach(c => c.id = chalId(c));   // même identifiant que le défi reçu par lien
+const allChals = () => [...myChals, ...CHALLENGES.filter(c => !myChals.some(m => m.id === c.id))];
+function saveChal(c) { myChals = myChals.filter(x => x.id !== c.id); myChals.unshift(c); myChals = myChals.slice(0, 30); store.set('challenges', myChals); }
+/* éditeur de défi */
+function openChalEditor(base) {
+  const exOpts = CATEGORIES.flatMap(([, ids]) => ids).filter(id => !EX[id].mode || ['alt', 'seq', 'hold'].includes(EX[id].mode));
+  let steps = base ? base.steps.map(x => ({ ...x })) : [{ ex: 'pushup', reps: 30, rest: 60 }, { ex: 'squat', reps: 30, rest: 60 }];
+  const render = () => {
+    const views = new Set(steps.map(x => EX[x.ex].view).filter(v => v === 'side' || v === 'front'));
+    $('chalSteps').innerHTML = steps.map((x, k) => `<div class="chalrow"><select data-k="${k}" class="cx">${exOpts.map(id => `<option value="${id}" ${id === x.ex ? 'selected' : ''}>${esc(EX[id].name)}</option>`).join('')}</select>
+      <input type="number" class="cn" data-k="${k}" min="1" value="${x.reps || x.secs}" title="${EX[x.ex].mode === 'hold' ? 'secondes' : 'répétitions'}"><span class="small">${EX[x.ex].mode === 'hold' ? 's' : 'reps'}</span>
+      <input type="number" class="cr" data-k="${k}" min="0" step="5" value="${x.rest || 0}" title="récupération (s)"><span class="small">s récup</span><button class="btn ghost cd" data-k="${k}" title="Retirer">×</button></div>`).join('');
+    $('chalWarn').textContent = views.size > 1 ? `Attention : ${steps.filter(x => EX[x.ex].view === 'front').map(x => EX[x.ex].name).join(', ')} se filme de face, le reste de profil. Un défi équitable se fait sous un seul angle.` : '';
+    $('chalTotal').textContent = `${steps.length} étapes · ${steps.filter(x => x.reps).reduce((t, x) => t + x.reps, 0)} répétitions`;
+  };
+  openModal(`<h3>${base ? 'Modifier le défi' : 'Créer un défi'}</h3><p class="small">Pour le temps : le chrono tourne jusqu'à la dernière répétition. Seules les répétitions propres comptent. Les récupérations sont imposées et ne comptent pas dans le temps.</p>
+    <div class="grid2"><label class="f">Nom du défi<input id="chalName" maxlength="40" value="${esc(base?.name || '')}" placeholder="Ex. Warrior 300"></label><label class="f">Créé par<input id="chalBy" maxlength="30" value="${esc(base?.by || store.get('name0', ''))}" placeholder="Ton nom ou pseudo"></label></div>
+    <div id="chalSteps" class="chalsteps"></div><p class="small" id="chalTotal"></p><p class="small warn" id="chalWarn"></p>
+    <div class="grid2"><button class="btn" id="chalAdd">+ Étape</button><button class="btn pri" id="chalSave">Enregistrer</button></div><div class="grid2" style="margin-top:8px"><button class="btn" data-close>Annuler</button></div>`);
+  render();
+  $('chalSteps').onchange = e => { const k = +e.target.dataset.k; if (e.target.classList.contains('cx')) { const ex = e.target.value; steps[k] = EX[ex].mode === 'hold' ? { ex, secs: 60, rest: steps[k].rest } : { ex, reps: steps[k].reps || 20, rest: steps[k].rest }; } else if (e.target.classList.contains('cn')) { const v = clamp(Math.round(+e.target.value || 1), 1, 1000); if (steps[k].secs) steps[k].secs = v; else steps[k].reps = v; } else if (e.target.classList.contains('cr')) steps[k].rest = clamp(Math.round(+e.target.value || 0), 0, 600); render(); };
+  $('chalSteps').onclick = e => { if (e.target.classList.contains('cd') && steps.length > 1) { steps.splice(+e.target.dataset.k, 1); render(); } };
+  $('chalAdd').onclick = () => { if (steps.length < 30) { steps.push({ ex: 'burpees', reps: 20, rest: 60 }); render(); } };
+  $('chalSave').onclick = () => {
+    const c = { chal: true, name: $('chalName').value.trim() || 'Mon défi', by: $('chalBy').value.trim() || 'Anonyme', steps: steps.map(x => ({ ...x })) };
+    if ($('chalBy').value.trim()) store.set('name0', $('chalBy').value.trim());
+    c.id = chalId(c); saveChal(c); st.circuit = c; closeModal(); renderCircuits(); updateButtons();
+    openModal(`<h3>« ${esc(c.name)} » est prêt</h3><p>${c.steps.map(chalStepText).join(' · ')}</p><p class="small">Fais-le une première fois pour fixer le temps à battre : à la fin, tu pourras partager le lien avec ton temps. Ta communauté verra ton chrono en direct pendant son essai.</p><div class="grid2"><button class="btn pri" data-close>OK</button><button class="btn" id="chalShareNow">Partager sans temps</button></div>`);
+    $('chalShareNow').onclick = () => shareLink(chalLink(c), `Défi « ${c.name} » sur Stancio`);
+  };
+}
+/* bilan d'un défi : temps, répétitions refusées, comparaison étape par étape, classement local, partage */
+function chalResultHtml(pl) {
+  const c = st.circuit, sp = st.splits, done = sp.length === c.steps.length, R = c.rec, t = done ? sp[sp.length - 1] : null;
+  const refused = pl.steps.reduce((a, x) => a + Math.max(0, x.reps - x.good), 0) + pl.S.partial;
+  let h = done ? `<p style="font-size:1.3em">Temps : <b>${fmtT(t)}</b> · ${refused} répétition${refused > 1 ? 's' : ''} refusée${refused > 1 ? 's' : ''}</p>` : `<p>Arrêté à l'étape ${sp.length + 1}/${c.steps.length} (${fmtT(workNow())} de travail).</p>`;
+  if (done && R) { const d = Math.round(t - R.t); h += `<p><b>${d < 0 ? `Tu bats ${esc(R.who)} de ${-d} s !` : d === 0 ? `Égalité parfaite avec ${esc(R.who)}` : `${esc(R.who)} garde ${d} s d'avance`}</b></p>`; }
+  const seg = (a, k) => a[k] - (k ? a[k - 1] : 0);
+  h += `<table><tr><td class="small">Étape</td><td class="small">toi</td>${R?.sp?.length ? `<td class="small">${esc(R.who)}</td>` : ''}<td class="small">refusées</td></tr>${c.steps.map((x, k) => `<tr><td>${k + 1}. ${esc(chalStepText(x))}</td><td>${sp[k] != null ? fmtT(seg(sp, k)) : '—'}</td>${R?.sp?.length ? `<td>${R.sp[k] != null ? fmtT(seg(R.sp, k)) : '—'}</td>` : ''}<td>${pl.steps[k] ? Math.max(0, pl.steps[k].reps - pl.steps[k].good) : '—'}</td></tr>`).join('')}</table>`;
+  if (done) {
+    const name = store.get('name0', '') || 'Moi', board = store.get('chalBoard', {});
+    const list = (board[c.id] ||= []); list.push({ who: name, t, nr: refused, d: Date.now() }); list.sort((a, b) => a.t - b.t); board[c.id] = list.slice(0, 10); store.set('chalBoard', board);
+    st.lastChal = { who: name, t, sp: sp.slice(), nr: refused };
+    if (!c.rec) { c.rec = { ...st.lastChal }; saveChal(c); }   // premier passage du créateur : son temps devient la référence
+    h += `<p class="small">Tes meilleurs temps sur ce défi : ${board[c.id].slice(0, 5).map(e => fmtT(e.t)).join(' · ')}</p>
+      <label class="f" style="margin:8px 0">Ton nom pour le partage<input id="chalMe" maxlength="30" value="${esc(store.get('name0', ''))}" placeholder="Pseudo"></label>
+      <div class="grid2"><button class="btn pri" id="chalShareMe">Défier avec mon temps</button><button class="btn" id="chalShareOrig">Partager le défi</button></div>`;
+  }
+  return h;
+}
+function bindChalResult() {
+  if (!$('chalShareMe')) return;
+  const c = st.circuit;
+  $('chalShareMe').onclick = () => { const me = $('chalMe').value.trim() || 'Moi'; store.set('name0', me); const mine = { ...c, rec: { ...st.lastChal, who: me } }; shareLink(chalLink(mine), `J'ai fait « ${c.name} » en ${fmtT(st.lastChal.t)} sur Stancio. Tu fais mieux ?`); };
+  $('chalShareOrig').onclick = () => shareLink(chalLink(c), `Défi « ${c.name} » par ${c.by} sur Stancio`);
+}
+/* ouverture d'un lien de défi */
+function openChalFromUrl() {
+  const q = Q.get('defi'); if (!q) return;
+  let c; try { c = chalDecode(q); } catch { cue('Lien de défi illisible', 'info', 2500); return; }
+  saveChal(c); setMode('circuit'); st.circuit = c; renderCircuits(); updateButtons();
+  history.replaceState(null, '', location.pathname);
+  openModal(`<h3>${esc(c.name)}</h3><p class="small">Défi créé par ${esc(c.by)}</p><p>${c.steps.map(chalStepText).join(' → ')}</p>
+    <p>Temps à battre : <b>${chalRef(c)}</b></p><p class="small">Seules les répétitions propres comptent. Place ta caméra de profil, corps entier visible, puis active la caméra et lance le défi. Tu verras en direct ton avance ou ton retard.</p>
+    <div class="grid2"><button class="btn pri" data-close>Relever le défi</button></div>`);
+}
 let restTimer = null;
 function endBlock(winner) {
   const b = st.block; st.phase = 'between';
@@ -713,9 +816,14 @@ function endBlock(winner) {
   if (st.mode === 'circuit') {
     const step = st.circuit.steps[st.stepIdx];
     active().forEach(p => p.steps.push({ ex: step.ex, reps: p.blockReps, good: p.blockGood, hold: Math.round(p.blockHold), goal: step.reps ? step.reps + ' reps' : step.secs + ' s' }));
+    if (isChal()) {
+      const t = prevSplit() + (lastNow - st.blockT0) / 1000; st.splits.push(+t.toFixed(1)); st.blockT0 = 0;
+      const R = st.circuit.rec, ref = R?.sp?.[st.stepIdx];
+      if (ref != null && st.stepIdx < st.circuit.steps.length - 1) { const d = Math.round(t - ref); say(d <= 0 ? `${-d} secondes d'avance sur ${R.who}` : `${d} secondes de retard sur ${R.who}`, true); }
+    }
     if (st.stepIdx < st.circuit.steps.length - 1) {
       st.stepIdx++; const next = st.circuit.steps[st.stepIdx];
-      return restThen(st.circuit.rest, `Suivant : ${EX[next.ex].name} · ${next.reps ? next.reps + ' répétitions' : next.secs + ' s'}`, EX[next.ex].hint, () => { selectEx(next.ex, true); beginBlock(); }, next);
+      return restThen(st.circuit.chal ? (st.circuit.steps[st.stepIdx - 1].rest || 0) : st.circuit.rest, `Suivant : ${EX[next.ex].name} · ${next.reps ? next.reps + ' répétitions' : next.secs + ' s'}`, EX[next.ex].hint, () => { selectEx(next.ex, true); beginBlock(); }, next);
     }
     return finishSession(null);
   }
@@ -738,18 +846,19 @@ function restThen(secs, txt, hint, then, nextStep) {
 }
 
 /* ============ démarrage, placement, fin ============ */
-function canRun() { const ex = EX[st.ex]; if (st.duel && ex.mode === 'form') return 'Les enchaînements se font seul'; if (st.duel && ex.mode === 'match') return 'Le mode Imiter se fait seul'; if (st.duel && ex.mode === 'auto') return 'Le mode Auto se fait seul'; if (st.mode === 'challenge' && ex.mode && ex.mode !== 'alt' && ex.mode !== 'seq') return 'Le défi se fait sur un exercice à répétitions'; return null; }
+function canRun() { const ex = EX[st.ex]; if (st.duel && isChal()) return 'Les défis se font seul (chacun son essai, puis on compare)'; if (st.duel && ex.mode === 'form') return 'Les enchaînements se font seul'; if (st.duel && ex.mode === 'match') return 'Le mode Imiter se fait seul'; if (st.duel && ex.mode === 'auto') return 'Le mode Auto se fait seul'; if (st.mode === 'challenge' && ex.mode && ex.mode !== 'alt' && ex.mode !== 'seq') return 'Le défi se fait sur un exercice à répétitions'; return null; }
 function start() {
   if (st.phase === 'run') {
     st.paused = !st.paused; const b = st.block;
     if (b?.kind === 'time') { if (st.paused) b.left = b.end - performance.now(); else b.end = performance.now() + b.left; }
+    if (st.paused) st.pauseT = lastNow; else if (st.pauseT) { st.blockT0 += lastNow - st.pauseT; st.pauseT = 0; }
     cue(st.paused ? 'Pause' : 'Reprise', 'info', 900); updateButtons(); return;
   }
   if ((st.phase !== 'idle' && st.phase !== 'done') || st.learn) return;
   const err = canRun(); if (err) { cue(err, 'info'); return; }
   try { if ($('tVoice').checked) speechSynthesis.speak(new SpeechSynthesisUtterance('')); } catch {}
   ac ??= new AudioContext();
-  players.forEach(p => { p.resetSession(); p.rec?.reset(); p.buf = []; }); st.rec = []; st.set = 1; st.stepIdx = 0; if (st.ex === 'auto') st.autoEx = null;
+  players.forEach(p => { p.resetSession(); p.rec?.reset(); p.buf = []; }); st.rec = []; st.splits = []; st.blockT0 = 0; st.pauseT = 0; st.set = 1; st.stepIdx = 0; if (st.ex === 'auto') st.autoEx = null;
   if (st.mode === 'circuit') { if (!st.circuit) { cue('Choisis un circuit', 'info'); return; } selectEx(st.circuit.steps[0].ex, true); }
   renderStats(); renderCalInfo();
   st.sessionStart = Date.now(); keepAwake();
@@ -786,7 +895,7 @@ function placingTick(now) {
 }
 function countdown() {
   st.phase = 'countdown'; $('place').hidden = true;
-  let n = 3; $('cdNum').textContent = n; $('cdTxt').textContent = st.mode === 'challenge' ? 'Un maximum de répétitions propres en 60 secondes' : exDef().hint; $('cdOv').hidden = false; beep(600);
+  let n = 3; $('cdNum').textContent = n; $('cdTxt').textContent = st.mode === 'challenge' ? 'Un maximum de répétitions propres en 60 secondes' : isChal() && st.stepIdx === 0 ? `${st.circuit.name} · temps à battre : ${chalRef(st.circuit)}` : exDef().hint; $('cdOv').hidden = false; beep(600);
   const t = setInterval(() => { n--; if (n <= 0) { clearInterval(t); $('cdOv').hidden = true; beep(1100, .2); beginBlock(); } else { $('cdNum').textContent = n; beep(600); } }, 1000);
 }
 function stopAll() {
@@ -812,11 +921,12 @@ function finishSession(winner) {
     say(winner ? `Victoire ${winner.i === 0 ? 'à gauche' : 'à droite'} !` : 'Égalité !', true);
   } else {
     const p = P[0], S = p.S, form = S.reps ? Math.round(S.good / S.reps * 100) : 0;
-    html += `<h3>${wasMode === 'challenge' ? 'Défi terminé' : wasMode === 'circuit' ? 'Circuit terminé' : 'Séance terminée'}</h3>`;
-    html += ex.mode === 'form' ? formHtml(P[0], ex.form) : ex.mode === 'hold' && wasMode !== 'circuit' ? `<p>${Math.round(S.hold)} s de tenue, dont ${Math.round(S.clean)} s avec une posture propre.</p>` : `<p><b>${S.reps}</b> répétitions, <b>${S.good}</b> propres (${form} %), ${S.partial} partielles.</p>`;
+    html += `<h3>${wasMode === 'challenge' ? 'Défi terminé' : wasMode === 'circuit' ? (st.circuit?.chal ? (st.splits.length === st.circuit.steps.length ? `${esc(st.circuit.name)} : terminé` : `${esc(st.circuit.name)} : interrompu`) : 'Circuit terminé') : 'Séance terminée'}</h3>`;
+    html += wasMode === 'circuit' && st.circuit?.chal ? '' : ex.mode === 'form' ? formHtml(P[0], ex.form) : ex.mode === 'hold' && wasMode !== 'circuit' ? `<p>${Math.round(S.hold)} s de tenue, dont ${Math.round(S.clean)} s avec une posture propre.</p>` : `<p><b>${S.reps}</b> répétitions, <b>${S.good}</b> propres (${form} %), ${S.partial} partielles.</p>`;
     say(wasMode === 'challenge' ? `Temps écoulé. ${S.good} répétitions propres.` : 'Séance terminée. Bravo.', true);
   }
-  if (wasMode === 'circuit') html += `<table><tr><td class="small">Étape</td><td class="small">propres / total</td></tr>${P[0].steps.map((s, k) => `<tr><td>${k + 1}. ${esc(EX[s.ex].name)}</td><td>${P.map(p => { const x = p.steps[k]; return EX[x.ex].mode === 'hold' ? `${x.hold} s` : `${x.good}/${x.reps}`; }).join(' · ')}</td></tr>`).join('')}</table>`;
+  if (wasMode === 'circuit' && st.circuit?.chal && !duel) html += chalResultHtml(P[0]);
+  else if (wasMode === 'circuit') html += `<table><tr><td class="small">Étape</td><td class="small">propres / total</td></tr>${P[0].steps.map((s, k) => `<tr><td>${k + 1}. ${esc(EX[s.ex].name)}</td><td>${P.map(p => { const x = p.steps[k]; return EX[x.ex].mode === 'hold' ? `${x.hold} s` : `${x.good}/${x.reps}`; }).join(' · ')}</td></tr>`).join('')}</table>`;
   const ft = faultText(P[0]); if (!duel && ft) html += `<p class="small">${esc(ft)}</p>`;
   if (!duel) { const vt = P[0].S.vel, at = asymText(P[0]);
     if (vt.length >= 4) { const ref = (vt[0] + vt[1]) / 2, last = (vt[vt.length - 1] + vt[vt.length - 2]) / 2; html += `<p class="small">Vitesse de poussée : ${Math.round(ref)}°/s sur les 2 premières, ${Math.round(last)}°/s sur les 2 dernières (${ref > 0 ? '−' + Math.max(0, Math.round((1 - last / ref) * 100)) : 0} %).</p>`; }
@@ -831,7 +941,7 @@ function finishSession(winner) {
   if (rp) html += `<canvas class="replay" id="replayCv" width="640" height="480"></canvas><p class="small" id="replayTxt">${esc(rp.caption)}</p>`;
   if (wasMode === 'challenge') html += P.map(p => `<label class="f" style="margin:10px 0">Prénom ${duel ? `(${PNAME[p.i].toLowerCase()})` : 'pour le classement'}<input id="name${p.i}" maxlength="20" autocomplete="off" value="${esc(store.get('name' + p.i, ''))}"></label>`).join('') + `<div class="grid2"><button class="btn pri" id="saveScore">Enregistrer</button><button class="btn" data-close>Fermer</button></div>`;
   else html += `<div class="grid2" style="margin-top:12px"><button class="btn pri" data-close>OK</button><button class="btn" id="again">Recommencer</button></div>`;
-  openModal(html); if ($('recExp')) $('recExp').onclick = () => exportRec({ ex: curExId(), mode: wasMode, gt: +$('recGt').value, notes: $('recNotes').value, engine: { reps: P[0].S.reps, good: P[0].S.good, partial: P[0].S.partial, faults: P[0].S.faults, univ: P[0].univN } });
+  openModal(html); bindChalResult(); if ($('recExp')) $('recExp').onclick = () => exportRec({ ex: curExId(), mode: wasMode, gt: +$('recGt').value, notes: $('recNotes').value, engine: { reps: P[0].S.reps, good: P[0].S.good, partial: P[0].S.partial, faults: P[0].S.faults, univ: P[0].univN } });
   if (rp) playReplay($('replayCv'), rp);
   if (wasMode === 'challenge') $('saveScore').onclick = () => {
     const b = store.get('board', []);
@@ -980,7 +1090,8 @@ function renderHUD() {
     else if (ex.mode === 'univ' && st.phase === 'idle') sub = 'Mouvement libre';
     if (!sub && st.ex === 'auto') sub = st.autoEx ? `Auto · ${EX[st.autoEx].name}` : 'Auto · en attente du mouvement';
     if (!sub) {
-      if (st.mode === 'circuit' && st.circuit && st.phase !== 'idle') sub = `${ex.name} · étape ${st.stepIdx + 1}/${st.circuit.steps.length}`;
+      if (isChal() && st.phase !== 'idle') { const d = chalDelta(); sub = `${ex.name} · étape ${st.stepIdx + 1}/${st.circuit.steps.length}` + (d != null ? ` · ${d <= 0 ? `${Math.round(-d)} s d'avance` : `${Math.round(d)} s de retard`} sur ${st.circuit.rec.who}` : ''); }
+      else if (st.mode === 'circuit' && st.circuit && st.phase !== 'idle') sub = `${ex.name} · étape ${st.stepIdx + 1}/${st.circuit.steps.length}`;
       else if (st.mode === 'free' && !duel && st.phase !== 'idle') sub = `Série ${st.set}/${settings().sets}${st.paused ? ' · pause' : ''}`;
       else if (duel && b?.kind === 'reps') sub = `${pl.blockGood} propres`;
       else if (st.phase === 'idle') sub = ex.name;
@@ -1004,7 +1115,7 @@ function flash(ok) { const f = $('flash'); f.className = 'flash go' + (ok ? '' :
 function updateButtons() {
   const has = !!(video.srcObject || video.src);
   $('startBtn').disabled = !ready || !has;
-  $('startBtn').textContent = st.phase === 'run' ? (st.paused ? 'Reprendre' : 'Pause') : (st.phase === 'placing' || st.phase === 'countdown' || st.phase === 'rest' || st.phase === 'between') ? 'En cours…' : (st.mode === 'challenge' ? 'Lancer le défi' : st.mode === 'circuit' ? 'Lancer le circuit' : 'Démarrer');
+  $('startBtn').textContent = st.phase === 'run' ? (st.paused ? 'Reprendre' : 'Pause') : (st.phase === 'placing' || st.phase === 'countdown' || st.phase === 'rest' || st.phase === 'between') ? 'En cours…' : (st.mode === 'challenge' ? 'Lancer le défi' : st.mode === 'circuit' ? (st.circuit?.chal ? 'Relever le défi' : 'Lancer le circuit') : 'Démarrer');
   $('stopBtn').disabled = st.phase === 'idle' || st.phase === 'done';
   renderHUD();
 }
@@ -1026,7 +1137,10 @@ function renderEx() {
   renderThumbs();
 }
 function renderCircuits() {
-  $('circList').innerHTML = CIRCUITS.map(c => `<button data-circ="${c.id}" aria-pressed="${st.circuit?.id === c.id}"><b>${esc(c.name)}</b><span>${c.dur} · ${c.steps.length} étapes · repos ${c.rest} s</span><div class="steps">${c.steps.map(s => `<em>${esc(EX[s.ex].name)} ${s.reps ? '×' + s.reps : s.secs + ' s'}</em>`).join('')}</div></button>`).join('');
+  const best = id => (store.get('chalBoard', {})[id] || [])[0];
+  $('circList').innerHTML = `<h3 class="cat">Défis</h3><button class="btn" id="chalNew" style="width:100%;margin-bottom:8px">+ Créer un défi</button>`
+    + allChals().map(c => { const b = best(c.id); return `<button data-chal="${c.id}" aria-pressed="${st.circuit?.id === c.id}"><b>${esc(c.name)}</b><span>par ${esc(c.by)} · à battre : ${c.rec ? fmtT(c.rec.t) : '—'}${b ? ` · ton record ${fmtT(b.t)}` : ''}${c.demo ? ' · démo' : ''}</span><div class="steps">${c.steps.map(x => `<em>${esc(chalStepText(x))}</em>`).join('')}</div></button>`; }).join('')
+    + `<h3 class="cat">Circuits</h3>` + CIRCUITS.map(c => `<button data-circ="${c.id}" aria-pressed="${st.circuit?.id === c.id}"><b>${esc(c.name)}</b><span>${c.dur} · ${c.steps.length} étapes · repos ${c.rest} s</span><div class="steps">${c.steps.map(s => `<em>${esc(EX[s.ex].name)} ${s.reps ? '×' + s.reps : s.secs + ' s'}</em>`).join('')}</div></button>`).join('');
 }
 function setMode(m) {
   if (st.phase !== 'idle' && st.phase !== 'done') stopAll();
@@ -1168,7 +1282,7 @@ function renderBoard() {
   $('board').innerHTML = !ok ? '<div><span>Défi disponible pour les exercices à répétitions</span></div>'
     : b.length ? b.map((r, i) => `<div><span>${i + 1}. ${esc(r.n)}</span><span>${r.s} propres / ${r.r}</span></div>`).join('') : `<div><span>Aucun score pour ${esc(EX[st.ex].name)}</span></div>`;
 }
-const exLabel = id => id.startsWith('circuit:') ? 'Circuit ' + (CIRCUITS.find(c => 'circuit:' + c.id === id)?.name || '') : (EX[id]?.name || id);
+const exLabel = id => id.startsWith('circuit:') ? (allChals().find(c => 'circuit:' + c.id === id) ? 'Défi ' + allChals().find(c => 'circuit:' + c.id === id).name : 'Circuit ' + (CIRCUITS.find(c => 'circuit:' + c.id === id)?.name || '')) : (EX[id]?.name || id);
 function renderHist() {
   const h = store.get('history', []);
   $('hist').innerHTML = h.length ? h.slice(0, 40).map(e => `<div><span>${esc(exLabel(e.ex))}${e.mode === 'challenge' ? ' · défi' : ''}${e.duel ? ' · ' + esc(e.who) : ''}</span><span>${EX[e.ex]?.mode === 'hold' ? e.hold + ' s' : `${e.good}/${e.reps}`} · ${new Date(e.d).toLocaleDateString('fr-CH', { day: '2-digit', month: '2-digit' })}</span></div>`).join('') : '<div><span>Pas encore de séance</span></div>';
@@ -1187,7 +1301,10 @@ $('stopBtn').onclick = () => { if (st.learn?.kind === 'form') { finishLearnForm(
 $('resetBtn').onclick = () => { stopAll(); players.forEach(p => { p.resetSession(); p.cal = {}; }); saveCal(); renderStats(); renderCalInfo(); cue('Compteurs et calibration remis à zéro', 'info', 1200); };
 $('exList').addEventListener('click', e => { if (e.target.id === 'learnBtn') openLearn(); else if (e.target.id === 'learnFormBtn') openLearnForm(); else if (e.target.id === 'delCustom') delCustom(); });
 $('exList').onclick = e => { const b = e.target.closest('[data-ex]'); if (!b || b.disabled) return; if (st.phase !== 'idle' && st.phase !== 'done') stopAll(); selectEx(b.dataset.ex); };
-$('circList').onclick = e => { const b = e.target.closest('[data-circ]'); if (!b) return; st.circuit = CIRCUITS.find(c => c.id === b.dataset.circ); renderCircuits(); };
+$('circList').onclick = e => {
+  if (e.target.id === 'chalNew') { openChalEditor(); return; }
+  const h = e.target.closest('[data-chal]'); if (h) { st.circuit = allChals().find(c => c.id === h.dataset.chal); renderCircuits(); updateButtons(); return; }
+  const b = e.target.closest('[data-circ]'); if (!b) return; st.circuit = CIRCUITS.find(c => c.id === b.dataset.circ); renderCircuits(); updateButtons(); };
 document.querySelector('.tabs').onclick = e => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); };
 $('tDuel').onchange = e => {
   stopAll(); st.duel = e.target.checked;
@@ -1240,7 +1357,7 @@ $('installBtn').onclick = async () => {
 if ('serviceWorker' in navigator && !BENCH && location.hostname !== 'localhost') navigator.serviceWorker.register('sw.js').catch(() => {});
 
 /* ============ banc de test (développement) ============ */
-if (DEBUG) window.__stancio = { dbg, players, st, EX, editSegments, toTrack, exportRec, get forms() { return forms; } };
+if (DEBUG) window.__stancio = { dbg, players, st, EX, editSegments, toTrack, exportRec, finishSession, chalEncode, chalDecode, allChals, get forms() { return forms; } };
 async function runBench() {
   $('tVoice').checked = false; $('tGuide').checked = false;
   $('setReps').value = 999; $('setSets').value = 1;
@@ -1249,6 +1366,10 @@ async function runBench() {
   if (!Q.get('replay')) await loadModel(Q.get('model') || 'lite');
   $('startOv').hidden = true;
   st.block = { kind: 'reps', target: 999 }; st.phase = 'run'; players[0].mark();
+  if (Q.get('chal')) {   // test d'un défi complet (récupérations à 0)
+    setMode('circuit'); st.circuit = chalDecode(Q.get('chal')); st.stepIdx = 0; st.splits = []; players[0].resetSession();
+    selectEx(st.circuit.steps[0].ex, true); beginBlock();
+  }
   const dir = Q.get('frames'), n = +Q.get('n'), fpsB = +(Q.get('fps') || 15);
   if (Q.get('replay')) {
     const D = await (await fetch(`_bench/${dir}.${Q.get('replay')}.json`)).json();
@@ -1298,9 +1419,10 @@ async function runBench() {
     window.__dump = { dims: benchDims, frames: dump };
   }
   const S = players[0].S;
-  window.__bench = { reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[curExId()] || null, autoEx: st.autoEx || null, vel: players[0].S.vel, asym: players[0].S.asym, univ: players[0].univN, shape: players[0].S.shape, form: players[0].ft && exDef().form ? (() => { const R = formReport(exDef().form, players[0].ft.finish()); return { order: R.order, issues: R.issues.map(i => issueText(exDef().form, i)), score: R.score, fluid: R.fluid, rows: R.rows.map(r => [r.name, r.score, r.tempo, r.fluid]) }; })() : null, where: detector.where, delegate: detector.delegate };
+  window.__bench = { chal: Q.get('chal') ? { splits: st.splits, steps: players[0].steps, modal: $('modal').hidden ? '' : $('modalCard').innerText.slice(0, 300) } : null, reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[curExId()] || null, autoEx: st.autoEx || null, vel: players[0].S.vel, asym: players[0].S.asym, univ: players[0].univN, shape: players[0].S.shape, form: players[0].ft && exDef().form ? (() => { const R = formReport(exDef().form, players[0].ft.finish()); return { order: R.order, issues: R.issues.map(i => issueText(exDef().form, i)), score: R.score, fluid: R.fluid, rows: R.rows.map(r => [r.name, r.score, r.tempo, r.fluid]) }; })() : null, where: detector.where, delegate: detector.delegate };
 }
 
 /* ============ init ============ */
 renderEx(); renderCircuits(); renderBoard(); renderHist(); renderStats(); renderCalInfo(); updateButtons();
+if (!BENCH) openChalFromUrl();
 if (BENCH) runBench(); else loadModel(wantedKind());

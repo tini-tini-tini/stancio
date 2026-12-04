@@ -32,6 +32,14 @@ Web app (installable, hors ligne) qui compte les répétitions et corrige la pos
 - **Bilan** : pour chaque mouvement, une note de ressemblance (alignement DTW), le rythme par rapport au modèle, la fluidité (à-coups et arrêts, rapportés au modèle) et l'articulation la plus en écart. Le bilan signale aussi les mouvements sautés, inversés, refaits ou oubliés.
 - **Banc de test** : une forme de référence fabriquée à partir de 4 clips (squat, jumping jacks, tractions, pompes), rejouée par d'autres personnes. Le bilan final est juste dans les 7 cas : ordre correct, rythme ×1,6, inversion, mouvement sauté, arrêt avant la fin, échauffement parasite, et même personne. L'affichage en direct peut se tromper quelques secondes avant de se corriger. Le découpage automatique reste à valider sur de vraies formes de Tai-chi.
 
+## Défis de créateurs
+- **Créer un défi** (onglet Circuits) : une suite d'étapes « pour le temps » (ex. 30 pompes, récup 60 s, 30 squats…). Seules les répétitions propres comptent, et les récupérations imposées ne comptent pas dans le chrono. L'éditeur prévient si les exercices demandent des angles de caméra différents.
+- **Lien partageable** : tout le défi et le temps à battre tiennent dans l'adresse (`?defi=…`, environ 230 caractères), sans serveur. Le premier passage du créateur fixe la référence.
+- **En direct** : un chrono de travail, l'avance ou le retard sur la référence au même point du défi (interpolé dans l'étape), et une annonce vocale à chaque étape.
+- **Bilan** : le temps, les répétitions refusées, la comparaison étape par étape et les meilleurs temps sur l'appareil. « Défier avec mon temps » partage le défi avec ton chrono comme nouvelle référence.
+- Le chrono suit le temps de la caméra ou de la vidéo : un défi filmé puis analysé (« Analyser une vidéo ») garde un temps exact.
+- Défi de démonstration : « Défi Commando », par un coach fictif.
+
 ## Enregistrer pour le banc de test
 Option dans les réglages. Pendant la séance, Stancio garde les points du corps de la personne suivie, sans la vidéo. À la fin, on indique le vrai nombre et les défauts réels, puis on exporte un fichier compressé (environ 600 Ko par minute ; partage direct sur mobile). Ce fichier se rejoue tel quel dans le banc (`?bench=1&replay=…`).
 
