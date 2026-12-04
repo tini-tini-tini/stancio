@@ -25,6 +25,16 @@ Web app (installable, hors ligne) qui compte les répétitions et corrige la pos
   - Comptage sur le banc de test, sans rien savoir de l'exercice : 71 % exacts, 88 % à ±1.
   - Notes de ressemblance : médiane 90 pour le même exercice, 0 pour un autre.
 
+## Enchaînements (Tai-chi, Qi gong…)
+- **Apprendre une forme** : on l'enregistre une fois, en entier, avec la caméra ou depuis la vidéo d'un professeur. Stancio la découpe aux ralentissements nets. On peut rejouer chaque mouvement en fantôme, le nommer, fusionner des mouvements et ajuster le nombre de coupes.
+- **Mesures** : 53 mesures par image. Aux angles et hauteurs s'ajoutent la direction de chaque segment des bras et des jambes dans le repère du corps (insensible à l'angle de caméra), l'inclinaison par rapport à la verticale, la rotation du buste et le transfert du poids. Une articulation mal vue dans le modèle n'est pas comptée.
+- **Suivi en direct** : décodage de Viterbi sur les images de la forme, environ 0,4 ms par pas. Le rythme est libre (de très lent à 3× plus vite). Passer au mouvement suivant est gratuit, sauter ou revenir en arrière coûte une pénalité, et des états « avant le début » et « hors forme » absorbent l'échauffement et les gestes parasites. Un fantôme vert montre la suite, et chaque mouvement est annoncé à voix haute.
+- **Bilan** : pour chaque mouvement, une note de ressemblance (alignement DTW), le rythme par rapport au modèle, la fluidité (à-coups et arrêts, rapportés au modèle) et l'articulation la plus en écart. Le bilan signale aussi les mouvements sautés, inversés, refaits ou oubliés.
+- **Banc de test** : une forme de référence fabriquée à partir de 4 clips (squat, jumping jacks, tractions, pompes), rejouée par d'autres personnes. Le bilan final est juste dans les 7 cas : ordre correct, rythme ×1,6, inversion, mouvement sauté, arrêt avant la fin, échauffement parasite, et même personne. L'affichage en direct peut se tromper quelques secondes avant de se corriger. Le découpage automatique reste à valider sur de vraies formes de Tai-chi.
+
+## Enregistrer pour le banc de test
+Option dans les réglages. Pendant la séance, Stancio garde les points du corps de la personne suivie, sans la vidéo. À la fin, on indique le vrai nombre et les défauts réels, puis on exporte un fichier compressé (environ 600 Ko par minute ; partage direct sur mobile). Ce fichier se rejoue tel quel dans le banc (`?bench=1&replay=…`).
+
 ## Conditions et énergie
 - **Calibration conservée** sur l'appareil. Elle est refaite automatiquement après 3 répétitions partielles d'affilée.
 - **Économie de batterie** : 1 image sur 3 analysée hors séance et pendant les repos, 1 sur 2 quand le corps est immobile pendant une séance, toutes dès que ça bouge.
@@ -45,6 +55,7 @@ js/exercises.js       exercices, catégories, circuits (déclaratifs)
 js/recognize.js       reconnaissance automatique de l'exercice
 js/universal.js       compteur universel (mouvement libre, contrôle)
 js/custom.js          apprentissage d'un exercice et note de ressemblance
+js/sequence.js        enchaînements : mesures, découpage, suivi, bilan
 js/detector.js        détecteur (worker ou fil principal)
 pose-worker.js        worker MediaPipe
 sw.js                 service worker (hors ligne)

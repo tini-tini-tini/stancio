@@ -107,3 +107,12 @@ label.f input,label.f select{min-height:40px;border-radius:8px;border:1px solid 
 .win{color:var(--ok);font-weight:600}
 details summary{cursor:pointer;color:var(--mute);font-size:13px}
 @media (prefers-reduced-motion:reduce){.gauge i,.cue,.flash{transition:none}}
+
+.segs{display:flex;flex-direction:column;gap:8px;max-height:46vh;overflow:auto;margin:8px 0}
+.segrow{display:flex;gap:10px;align-items:center;background:#ffffff0d;border-radius:12px;padding:6px}
+.segrow canvas{background:#0006;border-radius:10px;cursor:pointer;flex:none}
+.segrow>div{display:flex;flex-direction:column;gap:4px;flex:1;min-width:0}
+.segrow input.segname{width:100%;background:#0005;border:1px solid #ffffff22;border-radius:8px;color:inherit;padding:6px 8px;font:inherit}
+.segrow label{display:inline-flex;gap:4px;align-items:center}
+.recbox{margin-top:12px;padding:10px;border-radius:12px;background:#ffffff0d}
+.recbox h4{margin:0 0 4px}

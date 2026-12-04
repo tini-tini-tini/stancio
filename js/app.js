@@ -3,6 +3,7 @@ import { EX, SIDE, ICON, CATEGORIES, CIRCUITS, FAULT_LABEL, MATCH_ANGLES, MATCH_
 import { frameFeatures, Recognizer } from './recognize.js';
 import { motionVector, UniversalCounter } from './universal.js';
 import { learn, compare, DIM_NAMES } from './custom.js';
+import { features as formFeatures, weights as formWeights, toTrack, segment, buildForm, FormTracker, report as formReport, issueText, GHOST_IDS } from './sequence.js';
 
 /* ============ utilitaires ============ */
 const Q = new URLSearchParams(location.search);
@@ -86,7 +87,7 @@ class Player {
   constructor(i) { this.i = i; this.sm = null; this.lastSeen = 0; this.cal = {}; this.track = null; this.resetSession(); }
   resetSession() {
     this.S = { reps: 0, good: 0, partial: 0, list: [], faults: {}, hold: 0, clean: 0, durs: [], vel: [], asym: [], shape: [] };
-    this.univ = null; this.univN = 0; this.univT = 0; this.univLast = 0; this.mvBuf = []; this.partStreak = 0;
+    this.ft = null; this.yaw0 = null; this.formRep = null; this.formEnd = false; this.univ = null; this.univN = 0; this.univT = 0; this.univLast = 0; this.mvBuf = []; this.partStreak = 0;
     this.base = { reps: 0, good: 0, hold: 0 }; this.blockVel = []; this.velLoss = 0; this.velWarned = 0; this.replays = []; this.steps = [];
     this.poseIdx = 0; this.poseHold = 0; this.resetRep();
   }
@@ -108,10 +109,18 @@ function customDef(m) {
     joints: { l: [11, 13, 23, 25], r: [12, 14, 24, 26] }, metric: c => c.mv()[m.idx], checks: [] };
 }
 customs.forEach(m => { EX[m.id] = customDef(m); ICON[m.id] = ICON.custom; });
+/* ============ enchaînements (formes) ============ */
+let forms = store.get('forms', []);
+function formDef(m) {
+  return { name: m.name, form: m, mode: 'form', view: 'any', full: true,
+    hint: `${m.segs.length} mouvements · ${Math.round(m.dur)} s. Suis le fantôme vert : je te dis quel mouvement tu fais, s'il est fidèle, et si l'ordre est le bon.`,
+    joints: { l: [11, 13, 23, 25], r: [12, 14, 24, 26] }, checks: [] };
+}
+forms.forEach(m => { EX[m.id] = formDef(m); ICON[m.id] = ICON.form; });
 
 /* ============ état ============ */
 const st = {
-  ex: EX[store.get('ex', 'squat')] ? store.get('ex', 'squat') : 'squat', mode: 'free', learn: null, circuit: null, stepIdx: 0, duel: false,
+  ex: EX[store.get('ex', 'squat')] ? store.get('ex', 'squat') : 'squat', mode: 'free', learn: null, rec: [], circuit: null, stepIdx: 0, duel: false,
   phase: 'idle', paused: false, sessionStart: 0, block: null, placeOkT: 0, set: 1
 };
 const active = () => st.duel ? players : [players[0]];
@@ -245,6 +254,8 @@ function onResult(r, now) {
   const found = (r.landmarks || []).map((n, k) => ({ n, w: r.worldLandmarks[k] }));
   assign(found, now);
   trackMotion(players[0], now);
+  if ($('tRecord').checked && st.phase === 'run' && players[0].raw && st.rec.length < 15000) st.rec.push({ t: Math.round(now), n: rnd(players[0].raw.n), w: rnd(players[0].raw.w) });
+  if (st.learn?.kind === 'form') learnFormTick(now);
   if (st.learn && players[0].raw && players[0].sm) st.learn.frames.push({ n: players[0].sm.n.map(p => ({ ...p })), w: players[0].sm.w.map(p => ({ ...p })), t: now });
   for (const pl of active()) {
     if (pl.raw) { smooth(pl, pl.raw.w, pl.raw.n, now / 1000); pl.lastSeen = now; analyse(pl, now, dt); }
@@ -441,6 +452,7 @@ function analyseCore(pl, now, dt) {
     pl.univN = k;
   }
   if (ex.custom) { pl.mvBuf.push({ t: now, v: c.mv() }); while (pl.mvBuf.length && now - pl.mvBuf[0].t > 12000) pl.mvBuf.shift(); }
+  if (mode === 'form') return analyseForm(pl, ex, now, run, vw, vh);
   if (mode === 'univ') { pl.p = pl.univ ? clamp(pl.univ.u ?? 0, 0, 1) : 0; return; }
   if (mode === 'match') return analyseMatch(pl, c, now, dt, run);
   if (mode === 'hold') return analyseHold(pl, c, ex, dt, run);
@@ -580,6 +592,31 @@ function analyseReps(pl, c, ex, now, run) {
   addLabels(pl, c, ex);
   if (DEBUG && pl.i === 0) dbg.log.push([+(now / 1000).toFixed(3), +v.toFixed(1), +pl.p.toFixed(2), pl.rep.phase === 'move' ? 1 : 0, +c.ratio.toFixed(2), +c.A3(...TRIP[curExId()] || [11, 13, 15]).toFixed(1), +c.A2(...TRIP[curExId()] || [11, 13, 15]).toFixed(1), +c.visible.toFixed(2)]);
 }
+/* Enchaînement : suivi de la forme (décodage en direct), annonces et bilan */
+function analyseForm(pl, ex, now, run, vw, vh) {
+  if (!run || pl.formEnd) { if (!run) pl.p = 0; return; }
+  pl.ft ??= new FormTracker(ex.form);
+  const v = formFeatures(pl.sm.n, pl.sm.w, vw, vh, pl.yaw0); if (pl.yaw0 == null) { pl.yaw0 = v.yaw; v[43] = 0; }
+  for (const e of pl.ft.push(v, formWeights(pl.sm.n), now)) formEvent(pl, ex.form, e);
+  pl.p = pl.ft.pos / Math.max(1, pl.ft.M - 1);
+}
+function formEvent(pl, F, e) {
+  const S = F.segs, nm = k => S[k]?.name || '';
+  if (e.type === 'enter') { cue(nm(e.k) + (S[e.k + 1] ? ` · ensuite : ${nm(e.k + 1)}` : ' · dernier mouvement'), 'info', 3000); say(nm(e.k), true); }
+  else if (e.type === 'done') { if (e.score >= 70) { flash(true); beep(880, .07, .08); } else if (e.score >= 35 && e.part) coach(pl, `${nm(e.k)} : attention ${e.part}`); }
+  else if (e.type === 'unexpected' && e.expected < S.length) coach(pl, `Attendu : ${nm(e.expected)}`);
+  else if (e.type === 'end' && !pl.formEnd) { pl.formEnd = true; setTimeout(() => { if (st.phase === 'run') finishSession(null); }, 600); }
+}
+const tempoWord = t => t < .75 ? 'plus rapide que le modèle' : t > 1.35 ? 'plus lent que le modèle' : 'proche du modèle';
+function formHtml(pl, F) {
+  const R = pl.formRep; if (!R) return '<p>Aucun mouvement reconnu.</p>';
+  let h = `<p>Note <b>${R.score}</b>/100 · fluidité <b>${R.fluid}</b>/100 · ${R.complete}/${F.segs.length} mouvements · rythme ×${R.tempo} (${tempoWord(R.tempo)})</p>`;
+  h += `<table><tr><td class="small">Mouvement</td><td class="small">note</td><td class="small">rythme</td><td class="small">fluidité</td><td class="small">à travailler</td></tr>${R.rows.map(r => r.score == null
+    ? `<tr><td>${esc(r.name)}</td><td colspan="4" class="small">non fait</td></tr>`
+    : `<tr><td>${esc(r.name)}</td><td><b>${r.score}</b></td><td>×${r.tempo}</td><td>${r.fluid}</td><td class="small">${r.score < 85 ? esc(r.part) : '✓'}</td></tr>`).join('')}</table>`;
+  h += R.issues.length ? R.issues.map(i => `<p class="small">⚠ ${esc(issueText(F, i))}</p>`).join('') : (R.complete === F.segs.length ? '<p class="small">Ordre respecté ✓</p>' : '');
+  return h;
+}
 function analyseAlt(pl, c, ex, now, run) {
   const th = thresholds(pl, ex), vals = ex.metricLR(c), ids = [SIDE.l.k, SIDE.r.k];
   vals.forEach((v, k) => { if (c.vis(ids[k]) > .4) stepMachine(pl, pl.alt[k], v, th, ex, c, now, run); });
@@ -701,7 +738,7 @@ function restThen(secs, txt, hint, then, nextStep) {
 }
 
 /* ============ démarrage, placement, fin ============ */
-function canRun() { const ex = EX[st.ex]; if (st.duel && ex.mode === 'match') return 'Le mode Imiter se fait seul'; if (st.duel && ex.mode === 'auto') return 'Le mode Auto se fait seul'; if (st.mode === 'challenge' && ex.mode && ex.mode !== 'alt' && ex.mode !== 'seq') return 'Le défi se fait sur un exercice à répétitions'; return null; }
+function canRun() { const ex = EX[st.ex]; if (st.duel && ex.mode === 'form') return 'Les enchaînements se font seul'; if (st.duel && ex.mode === 'match') return 'Le mode Imiter se fait seul'; if (st.duel && ex.mode === 'auto') return 'Le mode Auto se fait seul'; if (st.mode === 'challenge' && ex.mode && ex.mode !== 'alt' && ex.mode !== 'seq') return 'Le défi se fait sur un exercice à répétitions'; return null; }
 function start() {
   if (st.phase === 'run') {
     st.paused = !st.paused; const b = st.block;
@@ -712,7 +749,7 @@ function start() {
   const err = canRun(); if (err) { cue(err, 'info'); return; }
   try { if ($('tVoice').checked) speechSynthesis.speak(new SpeechSynthesisUtterance('')); } catch {}
   ac ??= new AudioContext();
-  players.forEach(p => { p.resetSession(); p.rec?.reset(); p.buf = []; }); st.set = 1; st.stepIdx = 0; if (st.ex === 'auto') st.autoEx = null;
+  players.forEach(p => { p.resetSession(); p.rec?.reset(); p.buf = []; }); st.rec = []; st.set = 1; st.stepIdx = 0; if (st.ex === 'auto') st.autoEx = null;
   if (st.mode === 'circuit') { if (!st.circuit) { cue('Choisis un circuit', 'info'); return; } selectEx(st.circuit.steps[0].ex, true); }
   renderStats(); renderCalInfo();
   st.sessionStart = Date.now(); keepAwake();
@@ -761,6 +798,7 @@ function finishSession(winner) {
   if (st.mode === 'circuit' && st.phase === 'run') active().forEach(p => { const step = st.circuit.steps[st.stepIdx]; p.steps.push({ ex: step.ex, reps: p.blockReps, good: p.blockGood, hold: Math.round(p.blockHold), goal: step.reps ? step.reps + ' reps' : step.secs + ' s', cut: true }); });
   stopAll(); st.phase = 'done'; updateButtons(); beep(1300, .35);
   const P = active();
+  if (ex.mode === 'form' && !duel) { const pl = P[0]; pl.formRep = pl.ft ? formReport(ex.form, pl.ft.finish()) : null; pl.S.reps = pl.formRep?.complete || 0; pl.S.good = pl.formRep ? pl.formRep.rows.filter(r => r.score >= 70).length : 0; }
   // historique
   const h = store.get('history', []);
   P.forEach(p => { if (p.S.reps || p.S.hold > 3) h.unshift({ d: Date.now(), ex: wasMode === 'circuit' ? 'circuit:' + st.circuit.id : curExId(), reps: p.S.reps, good: p.S.good, partial: p.S.partial, hold: Math.round(p.S.hold), dur: Math.round((Date.now() - st.sessionStart) / 1000), mode: wasMode, duel, who: duel ? PNAME[p.i] : '' }); });
@@ -775,7 +813,7 @@ function finishSession(winner) {
   } else {
     const p = P[0], S = p.S, form = S.reps ? Math.round(S.good / S.reps * 100) : 0;
     html += `<h3>${wasMode === 'challenge' ? 'Défi terminé' : wasMode === 'circuit' ? 'Circuit terminé' : 'Séance terminée'}</h3>`;
-    html += ex.mode === 'hold' && wasMode !== 'circuit' ? `<p>${Math.round(S.hold)} s de tenue, dont ${Math.round(S.clean)} s avec une posture propre.</p>` : `<p><b>${S.reps}</b> répétitions, <b>${S.good}</b> propres (${form} %), ${S.partial} partielles.</p>`;
+    html += ex.mode === 'form' ? formHtml(P[0], ex.form) : ex.mode === 'hold' && wasMode !== 'circuit' ? `<p>${Math.round(S.hold)} s de tenue, dont ${Math.round(S.clean)} s avec une posture propre.</p>` : `<p><b>${S.reps}</b> répétitions, <b>${S.good}</b> propres (${form} %), ${S.partial} partielles.</p>`;
     say(wasMode === 'challenge' ? `Temps écoulé. ${S.good} répétitions propres.` : 'Séance terminée. Bravo.', true);
   }
   if (wasMode === 'circuit') html += `<table><tr><td class="small">Étape</td><td class="small">propres / total</td></tr>${P[0].steps.map((s, k) => `<tr><td>${k + 1}. ${esc(EX[s.ex].name)}</td><td>${P.map(p => { const x = p.steps[k]; return EX[x.ex].mode === 'hold' ? `${x.hold} s` : `${x.good}/${x.reps}`; }).join(' · ')}</td></tr>`).join('')}</table>`;
@@ -785,11 +823,15 @@ function finishSession(winner) {
     if (at) html += `<p class="small">${esc(at)}.</p>`;
     if (P[0].S.shape.length) { const sh = P[0].S.shape; html += `<p class="small">Ressemblance au modèle : ${Math.round(sh.reduce((a, b) => a + b, 0) / sh.length)} / 100 en moyenne (${sh.filter(x => x >= ENG.shapeMin).length}/${sh.length} répétitions fidèles).</p>`; }
     const uc = univCheck(P[0], ex); if (uc) html += `<p class="small">${esc(uc)}</p>`; }
+  const recN = st.rec.length;
+  if (recN > 20 && !duel) html += `<div class="recbox"><h4>Banc de test</h4><p class="small">${recN} images enregistrées (points du corps seulement, pas de vidéo).</p>
+    <div class="grid2"><label class="f">Vrai nombre<input id="recGt" type="number" min="0" value="${P[0].S.reps + P[0].S.partial}"></label><label class="f">Défauts réels<input id="recNotes" maxlength="200" placeholder="ex. 3 avec le dos rond"></label></div>
+    <button class="btn" id="recExp" style="margin-top:8px">Exporter le fichier</button></div>`;
   const rp = pickReplay(P[0]);
   if (rp) html += `<canvas class="replay" id="replayCv" width="640" height="480"></canvas><p class="small" id="replayTxt">${esc(rp.caption)}</p>`;
   if (wasMode === 'challenge') html += P.map(p => `<label class="f" style="margin:10px 0">Prénom ${duel ? `(${PNAME[p.i].toLowerCase()})` : 'pour le classement'}<input id="name${p.i}" maxlength="20" autocomplete="off" value="${esc(store.get('name' + p.i, ''))}"></label>`).join('') + `<div class="grid2"><button class="btn pri" id="saveScore">Enregistrer</button><button class="btn" data-close>Fermer</button></div>`;
   else html += `<div class="grid2" style="margin-top:12px"><button class="btn pri" data-close>OK</button><button class="btn" id="again">Recommencer</button></div>`;
-  openModal(html);
+  openModal(html); if ($('recExp')) $('recExp').onclick = () => exportRec({ ex: curExId(), mode: wasMode, gt: +$('recGt').value, notes: $('recNotes').value, engine: { reps: P[0].S.reps, good: P[0].S.good, partial: P[0].S.partial, faults: P[0].S.faults, univ: P[0].univN } });
   if (rp) playReplay($('replayCv'), rp);
   if (wasMode === 'challenge') $('saveScore').onclick = () => {
     const b = store.get('board', []);
@@ -867,6 +909,8 @@ function draw() {
     if (!pl.sm) continue;
     const n = pl.sm.n;
     if (pl.match && $('tGhost').checked) drawGhost(pl.match.ref.n, n, P, lw);
+    const fx = exDef().form;
+    if (fx && $('tGhost').checked && !st.learn) drawFormGhost(pl.ft && st.phase === 'run' && pl.ft.shown >= 0 ? pl.ft.ghostAt() : fx.g[0], n, P, lw);
     g.lineCap = 'round'; g.lineWidth = lw;
     for (const [a, b] of BONES) {
       if ((n[a].visibility ?? 1) < .4 || (n[b].visibility ?? 1) < .4) continue;
@@ -897,6 +941,14 @@ function drawGuide(ox, oy, w, h) {
   });
   g.setLineDash([]);
 }
+const GB = BONES.filter(([a, b]) => GHOST_IDS.includes(a) && GHOST_IDS.includes(b)).map(([a, b]) => [GHOST_IDS.indexOf(a), GHOST_IDS.indexOf(b)]);
+function drawFormGhost(gp, n, P, lw) {
+  if (!gp) return;
+  const vw = video.videoWidth || 1, vh = video.videoHeight || 1, hp = mid(n[23], n[24]), sh = mid(n[11], n[12]);
+  const L = Math.hypot((sh.x - hp.x) * vw, (sh.y - hp.y) * vh) || 1, pt = i => ({ x: hp.x + gp[2 * i] * L / vw, y: hp.y + gp[2 * i + 1] * L / vh });
+  g.strokeStyle = '#3ddc8488'; g.lineWidth = lw * 2.2; g.lineCap = 'round';
+  for (const [a, b] of GB) { const [x1, y1] = P(pt(a)), [x2, y2] = P(pt(b)); g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); }
+}
 function drawGhost(ref, n, P, lw) {
   const vw = video.videoWidth, vh = video.videoHeight;
   const tor = q => { const sh = mid(q[11], q[12]), hp = mid(q[23], q[24]); return { hp, L: Math.hypot((sh.x - hp.x) * vw, (sh.y - hp.y) * vh) || 1 }; };
@@ -913,11 +965,17 @@ function renderHUD() {
   for (const pl of active()) {
     let main, sub = '';
     if (ex.mode === 'hold') { const tgt = b?.kind === 'hold' ? b.target : settings().hold; main = `${Math.floor(pl.blockHold)}<small>/${tgt} s</small>`; }
+    else if (ex.mode === 'form') {
+      const K = ex.form.segs.length, k = pl.ft?.shown ?? -1;
+      main = `${k >= 0 && k < K ? k + 1 : k >= K ? K : 0}<small>/${K}</small>`;
+      sub = k >= 0 && k < K ? `${ex.form.segs[k].name} · ${pl.ft.match} %` : k >= K ? 'Forme terminée' : (st.phase === 'run' ? 'Prends la position de départ' : ex.name);
+    }
     else if (ex.mode === 'match') { main = `${pl.S.reps}<small> séq.</small>`; sub = poses.length ? `Pose ${pl.poseIdx % poses.length + 1}/${poses.length} · ${Math.round((pl.match?.sc || 0) * 100)} %` : 'Aucune pose capturée'; }
     else if (b?.kind === 'reps') main = `${pl.blockReps}<small>/${b.target}</small>`;
     else if (b?.kind === 'time') main = `${pl.blockReps}`;
     else main = `${pl.S.reps}`;
-    if (st.learn) { main = `${Math.max(0, Math.ceil(ENG.learnSecs - (lastNow - st.learn.t0) / 1000))}<small> s</small>`; sub = 'Apprentissage : fais 3 à 5 répétitions'; }
+    if (st.learn?.kind === 'form') { const t = Math.max(0, (lastNow - st.learn.t0) / 1000); main = `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`; sub = st.learn.src === 'video' ? 'Apprentissage depuis la vidéo…' : 'Fais ta forme · immobile 3 s pour finir'; }
+    else if (st.learn) { main = `${Math.max(0, Math.ceil(ENG.learnSecs - (lastNow - st.learn.t0) / 1000))}<small> s</small>`; sub = 'Apprentissage : fais 3 à 5 répétitions'; }
     else if (ex.custom && pl.lastShape && st.phase !== 'idle') sub = `Ressemblance ${pl.lastShape.score} %`;
     else if (ex.mode === 'univ' && st.phase === 'idle') sub = 'Mouvement libre';
     if (!sub && st.ex === 'auto') sub = st.autoEx ? `Auto · ${EX[st.autoEx].name}` : 'Auto · en attente du mouvement';
@@ -959,10 +1017,10 @@ function selectEx(id, keep) {
   renderEx(); renderBoard(); renderCalInfo(); renderHUD();
 }
 function renderEx() {
-  const dis = id => (st.duel && ['match', 'auto'].includes(EX[id].mode)) || (st.mode === 'challenge' && ['hold', 'match', 'auto'].includes(EX[id].mode));
-  const cats = [...CATEGORIES, ['Mes exercices', customs.map(m => m.id)]];
+  const dis = id => (st.duel && ['match', 'auto', 'form'].includes(EX[id].mode)) || (st.mode === 'challenge' && ['hold', 'match', 'auto', 'form', 'univ'].includes(EX[id].mode));
+  const cats = [...CATEGORIES, ['Mes exercices', [...forms.map(m => m.id), ...customs.map(m => m.id)]]];
   $('exList').innerHTML = cats.map(([cat, ids]) => `<h3 class="cat">${cat}</h3><div class="ex">${ids.map(id => `<button aria-pressed="${id === st.ex}" data-ex="${id}" ${dis(id) ? 'disabled' : ''}><svg viewBox="0 0 24 24">${ICON[id]}</svg>${esc(EX[id].name)}</button>`).join('')}</div>`).join('')
-    + `<div class="grid2" style="margin-top:8px"><button class="btn" id="learnBtn">+ Apprendre un exercice</button>${EX[st.ex].custom ? '<button class="btn ghost" id="delCustom">Supprimer celui-ci</button>' : ''}</div>`;
+    + `<div class="grid2" style="margin-top:8px"><button class="btn" id="learnBtn">+ Exercice répété</button><button class="btn" id="learnFormBtn">+ Enchaînement</button></div>${EX[st.ex].custom || EX[st.ex].form ? '<div class="grid2" style="margin-top:8px"><button class="btn ghost" id="delCustom">Supprimer celui-ci</button></div>' : ''}`;
   $('exHint').textContent = EX[st.ex].hint;
   $('poseBox').hidden = st.ex !== 'pose';
   renderThumbs();
@@ -989,6 +1047,20 @@ function renderThumbs() {
     x.strokeStyle = '#ff5c39'; x.lineWidth = 4; x.lineCap = 'round';
     for (const [a, b] of BONES) { x.beginPath(); x.moveTo(ox + pts[a].x * sc, oy + pts[a].y * sc); x.lineTo(ox + pts[b].x * sc, oy + pts[b].y * sc); x.stroke(); }
   });
+}
+/* ============ enregistrement pour le banc de test ============ */
+const r4 = v => Math.round(v * 1e4) / 1e4;
+const rnd = pts => pts.map(p => ({ x: r4(p.x), y: r4(p.y), z: r4(p.z || 0), visibility: Math.round((p.visibility ?? 1) * 100) / 100 }));
+async function exportRec(meta) {
+  const data = { app: 'stancio', v: 1, ...meta, date: new Date().toISOString(), dims: [video.videoWidth, video.videoHeight], model: modelKind, ua: navigator.userAgent,
+    frames: st.rec.map(f => ({ t: f.t, landmarks: [f.n], worldLandmarks: [f.w] })) };
+  let blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+  let name = `stancio-${meta.ex}-${data.date.slice(0, 16).replace(/[:T]/g, '-')}.json`;
+  if ('CompressionStream' in window) { try { blob = await new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).blob(); name += '.gz'; } catch {} }
+  const file = new File([blob], name, { type: name.endsWith('.gz') ? 'application/gzip' : 'application/json' });
+  if (isMobile && navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title: 'Stancio · séance enregistrée' }); return; } catch {} }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000); cue('Fichier exporté', 'ok', 1400);
 }
 /* ============ apprendre un exercice ============ */
 function openLearn() {
@@ -1020,8 +1092,68 @@ function finishLearn() {
   openModal(`<h3>« ${esc(m.name)} » appris ✓</h3><p>${m.reps} répétitions repérées · articulation suivie : <b>${DIM_NAMES[m.idx]}</b> (${Math.round(m.rest)}° → ${Math.round(m.peak)}°).</p><p class="small">Régularité entre tes répétitions : ${self} / 100. Lance une séance : chaque répétition sera comptée et notée, avec l'articulation qui s'écarte le plus du modèle.</p><div class="grid2"><button class="btn pri" data-close>OK</button><button class="btn" id="learnRedo">Refaire</button></div>`);
   $('learnRedo').onclick = () => { closeModal(); dropCustom(m.id); runLearn(m.name); };
 }
+/* ---- apprendre un enchaînement : caméra (je fais la forme) ou vidéo (un professeur) ---- */
+function openLearnForm() {
+  if (!ready) { cue('Le modèle se charge encore', 'info'); return; }
+  if (st.phase !== 'idle' && st.phase !== 'done') stopAll();
+  openModal(`<h3>Apprendre un enchaînement</h3><p class="small">Enregistre la forme une fois, en entier, à ton rythme : depuis la caméra en la faisant, ou depuis la vidéo d'un professeur (corps entier visible). Stancio la découpe ensuite en mouvements que tu nommes.</p>
+    <label class="f" style="margin:10px 0">Nom de la forme<input id="formName" maxlength="30" autocomplete="off" placeholder="Ex. Forme 24 – début"></label>
+    <div class="grid2"><button class="btn pri" id="formCam">Avec la caméra</button><label class="btn" id="formVidLbl">Depuis une vidéo<input type="file" accept="video/*" id="formVid" hidden></label></div>
+    <div class="grid2" style="margin-top:8px"><button class="btn" data-close>Annuler</button></div>`);
+  const nm = () => $('formName').value.trim() || `Forme ${forms.length + 1}`;
+  $('formCam').onclick = async () => { const name = nm(); closeModal(); if (!video.srcObject) { await startCamera(); } recordForm(name, 'cam'); };
+  $('formVid').onchange = async e => { const f = e.target.files[0]; if (!f) return; const name = nm(); closeModal(); await startFile(f); video.loop = false; video.currentTime = 0; recordForm(name, 'video'); };
+}
+function recordForm(name, src) {
+  const go = () => { st.phase = 'learn'; st.learn = { kind: 'form', frames: [], t0: lastNow, name, src, moved: false }; players.forEach(p => { p.sm = null; p.oe = null; }); updateButtons(); };
+  if (src === 'video') { go(); video.onended = () => { video.onended = null; if (st.learn?.kind === 'form') finishLearnForm(); }; return; }
+  let n = 3; st.phase = 'countdown'; $('cdNum').textContent = n; $('cdTxt').textContent = 'Prends la position de départ de la forme'; $('cdOv').hidden = false; beep(600); updateButtons();
+  const iv = setInterval(() => { if (--n > 0) { $('cdNum').textContent = n; beep(600); return; } clearInterval(iv); $('cdOv').hidden = true; beep(1000, .15); say('Vas-y', true); go(); }, 1000);
+}
+/* fin automatique (caméra) : immobile 3 s après avoir bougé au moins 5 s ; 3 minutes au plus */
+function learnFormTick(now) {
+  const L = st.learn; if (L.src !== 'cam') return;
+  const dur = now - L.t0; if (!stillSince && dur > 1500) L.moved = true;
+  if ((L.moved && dur > 5000 && stillSince && now - stillSince > 3000) || dur > 180000) finishLearnForm();
+}
+function finishLearnForm() {
+  const L = st.learn; st.learn = null; st.phase = 'idle'; video.onended = null; if (video.src && !video.srcObject) video.pause(); updateButtons();
+  if (!L || L.frames.length < 30) { cue('Enregistrement trop court', 'info'); return; }
+  const track = toTrack(L.frames, video.videoWidth || 1, video.videoHeight || 1);
+  beep(1200, .12); editSegments(track, L.name, 1);
+}
+/* découpage : chaque mouvement est montré en fantôme animé, on le nomme, on fusionne, on ajuste le nombre de coupes */
+let segAnim = 0;
+function editSegments(track, name, sens, keepNames = []) {
+  const sg = segment(track, sens).segs;
+  const rows = sg.map((s, k) => `<div class="segrow"><canvas width="84" height="84" data-k="${k}" title="Rejouer"></canvas><div><input class="segname" data-k="${k}" maxlength="40" value="${esc(keepNames[k] || `Mouvement ${k + 1}`)}"><span class="small">${((s.b - s.a) / 10).toFixed(1)} s${k ? ` · <label><input type="checkbox" class="segmerge" data-k="${k}"> avec le précédent</label>` : ''}</span></div></div>`).join('');
+  openModal(`<h3>Découpage de « ${esc(name)} »</h3><p class="small">${sg.length} mouvements trouvés. Touche une vignette pour la rejouer, nomme chaque mouvement, fusionne ceux qui vont ensemble.</p>
+    <div class="segs">${rows}</div>
+    <div class="grid2" style="margin-top:8px"><button class="btn" id="segLess">Moins de coupes</button><button class="btn" id="segMore">Plus de coupes</button></div>
+    <div class="grid2" style="margin-top:8px"><button class="btn pri" id="segSave">Enregistrer la forme</button><button class="btn" data-close>Abandonner</button></div>`);
+  // vignette cadrée sur tout le mouvement (debout, accroupi ou allongé)
+  const fit = s => { let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let i = s.a; i <= s.b; i++) { const p = track.g[i]; for (let k = 0; k < p.length; k += 2) { x0 = Math.min(x0, p[k]); x1 = Math.max(x1, p[k]); y0 = Math.min(y0, p[k + 1]); y1 = Math.max(y1, p[k + 1]); } }
+    const sc = 70 / Math.max(x1 - x0, y1 - y0, .1); return { sc, ox: 42 - (x0 + x1) / 2 * sc, oy: 42 - (y0 + y1) / 2 * sc }; };
+  const draw1 = (cvs, gp, T) => { const x = cvs.getContext('2d'); x.clearRect(0, 0, 84, 84); x.strokeStyle = '#3ddc84'; x.lineWidth = 3; x.lineCap = 'round';
+    for (const [a, b] of GB) { x.beginPath(); x.moveTo(T.ox + gp[2 * a] * T.sc, T.oy + gp[2 * a + 1] * T.sc); x.lineTo(T.ox + gp[2 * b] * T.sc, T.oy + gp[2 * b + 1] * T.sc); x.stroke(); } };
+  document.querySelectorAll('.segrow canvas').forEach(c => { const s = sg[+c.dataset.k], T = fit(s); const d1 = (cv2, gp) => draw1(cv2, gp, T); d1(c, track.g[s.b]);
+    c.onclick = () => { cancelAnimationFrame(segAnim); let i = s.a, t0 = 0; const tick = t => { if (!t0) t0 = t; i = s.a + Math.floor((t - t0) / 100); if (i > s.b) { d1(c, track.g[s.b]); return; } d1(c, track.g[i]); segAnim = requestAnimationFrame(tick); }; segAnim = requestAnimationFrame(tick); }; });
+  const names = () => [...document.querySelectorAll('.segname')].map(i => i.value.trim());
+  $('segLess').onclick = () => editSegments(track, name, sens * .7);
+  $('segMore').onclick = () => editSegments(track, name, sens * 1.4);
+  $('segSave').onclick = () => {
+    const nm = names(), mg = new Set([...document.querySelectorAll('.segmerge')].filter(i => i.checked).map(i => +i.dataset.k));
+    const out = [], outN = [];
+    sg.forEach((s, k) => { if (mg.has(k) && out.length) out[out.length - 1].b = s.b; else { out.push({ ...s }); outN.push(nm[k] && !/^Mouvement \d+$/.test(nm[k]) ? nm[k] : `Mouvement ${out.length}`); } });
+    const m = buildForm(track, out, name, outN);
+    forms.push(m);
+    try { localStorage.setItem('stancio.forms', JSON.stringify(forms)); } catch { forms.pop(); cue('Plus de place sur l\'appareil : supprime une forme', 'info', 3000); return; }
+    EX[m.id] = formDef(m); ICON[m.id] = ICON.form; closeModal(); selectEx(m.id);
+    openModal(`<h3>« ${esc(m.name)} » enregistrée ✓</h3><p>${m.segs.length} mouvements · ${Math.round(m.dur)} s : ${m.segs.map(s => esc(s.name)).join(' → ')}.</p><p class="small">Lance une séance : suis le fantôme vert. Stancio annonce chaque mouvement reconnu, signale les écarts et l'ordre, puis te donne une note par mouvement (ressemblance, rythme, fluidité).</p><div class="grid2"><button class="btn pri" data-close>OK</button></div>`);
+  };
+}
 function dropCustom(id) { customs = customs.filter(m => m.id !== id); store.set('customs', customs); delete EX[id]; if (st.ex === id) selectEx('auto'); else renderEx(); }
-function delCustom() { const id = st.ex; if (!EX[id]?.custom) return; const nm = EX[id].name; dropCustom(id); cue(`« ${nm} » supprimé`, 'info', 1400); }
+function delCustom() { const id = st.ex; if (EX[id]?.form) { const nm = EX[id].name; forms = forms.filter(m => m.id !== id); store.set('forms', forms); delete EX[id]; selectEx('auto'); cue(`« ${nm} » supprimé`, 'info', 1400); return; } if (!EX[id]?.custom) return; const nm = EX[id].name; dropCustom(id); cue(`« ${nm} » supprimé`, 'info', 1400); }
 function capturePose() {
   if (!players[0].sm) { cue('Place-toi dans le cadre avant de capturer', 'info'); return; }
   let n = 3; $('cdNum').textContent = n; $('cdTxt').textContent = 'Prends la pose à capturer'; $('cdOv').hidden = false; beep(600);
@@ -1051,9 +1183,9 @@ function releaseAwake() { try { wakeLock?.release(); } catch {} wakeLock = null;
 $('camBtn').onclick = () => { ac ??= new AudioContext(); startCamera(); };
 $('fileIn').onchange = e => e.target.files[0] && startFile(e.target.files[0]);
 $('startBtn').onclick = start;
-$('stopBtn').onclick = () => { if (st.phase === 'run' || st.phase === 'rest' || st.phase === 'between') finishSession(null); else stopAll(); };
+$('stopBtn').onclick = () => { if (st.learn?.kind === 'form') { finishLearnForm(); return; } if (st.phase === 'run' || st.phase === 'rest' || st.phase === 'between') finishSession(null); else stopAll(); };
 $('resetBtn').onclick = () => { stopAll(); players.forEach(p => { p.resetSession(); p.cal = {}; }); saveCal(); renderStats(); renderCalInfo(); cue('Compteurs et calibration remis à zéro', 'info', 1200); };
-$('exList').addEventListener('click', e => { if (e.target.id === 'learnBtn') openLearn(); else if (e.target.id === 'delCustom') delCustom(); });
+$('exList').addEventListener('click', e => { if (e.target.id === 'learnBtn') openLearn(); else if (e.target.id === 'learnFormBtn') openLearnForm(); else if (e.target.id === 'delCustom') delCustom(); });
 $('exList').onclick = e => { const b = e.target.closest('[data-ex]'); if (!b || b.disabled) return; if (st.phase !== 'idle' && st.phase !== 'done') stopAll(); selectEx(b.dataset.ex); };
 $('circList').onclick = e => { const b = e.target.closest('[data-circ]'); if (!b) return; st.circuit = CIRCUITS.find(c => c.id === b.dataset.circ); renderCircuits(); };
 document.querySelector('.tabs').onclick = e => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); };
@@ -1108,7 +1240,7 @@ $('installBtn').onclick = async () => {
 if ('serviceWorker' in navigator && !BENCH && location.hostname !== 'localhost') navigator.serviceWorker.register('sw.js').catch(() => {});
 
 /* ============ banc de test (développement) ============ */
-if (DEBUG) window.__stancio = { dbg, players, st, EX };
+if (DEBUG) window.__stancio = { dbg, players, st, EX, editSegments, toTrack, exportRec, get forms() { return forms; } };
 async function runBench() {
   $('tVoice').checked = false; $('tGuide').checked = false;
   $('setReps').value = 999; $('setSets').value = 1;
@@ -1145,7 +1277,7 @@ async function runBench() {
           r = { landmarks: flip ? [mv, ...r.landmarks] : [...r.landmarks, mv], worldLandmarks: flip ? [o.worldLandmarks[0], ...r.worldLandmarks] : [...r.worldLandmarks, o.worldLandmarks[0]] };
         }
       }
-      onResult(r, off + k / fpsB * 1000);
+      onResult(r, off + (r.t != null ? r.t - D.frames[0].t : k / fpsB * 1000));
     });
   } else {
     const dump = [];
@@ -1166,7 +1298,7 @@ async function runBench() {
     window.__dump = { dims: benchDims, frames: dump };
   }
   const S = players[0].S;
-  window.__bench = { reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[curExId()] || null, autoEx: st.autoEx || null, vel: players[0].S.vel, asym: players[0].S.asym, univ: players[0].univN, shape: players[0].S.shape, where: detector.where, delegate: detector.delegate };
+  window.__bench = { reps: S.reps, good: S.good, partial: S.partial, faults: S.faults, cal: players[0].cal[curExId()] || null, autoEx: st.autoEx || null, vel: players[0].S.vel, asym: players[0].S.asym, univ: players[0].univN, shape: players[0].S.shape, form: players[0].ft && exDef().form ? (() => { const R = formReport(exDef().form, players[0].ft.finish()); return { order: R.order, issues: R.issues.map(i => issueText(exDef().form, i)), score: R.score, fluid: R.fluid, rows: R.rows.map(r => [r.name, r.score, r.tempo, r.fluid]) }; })() : null, where: detector.where, delegate: detector.delegate };
 }
 
 /* ============ init ============ */

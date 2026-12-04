@@ -26,6 +26,7 @@ export const ICON = {
   highknees: '<circle cx="11" cy="3.5" r="2"/><path d="M11 6v7l5-1v5M11 13v8M11 8l-4 3M11 8l4 2"/>',
   auto: '<circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/>',
   univ: '<path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3"/><path d="M18 3v4h-4M6 21v-4h4"/>',
+  form: '<path d="M3 17c3 0 4-10 9-10s4 10 9 10"/><circle cx="5" cy="6" r="1.5"/><circle cx="19" cy="6" r="1.5"/>',
   custom: '<path d="M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.5 6.7 19.4l1.2-6L3.4 9.3l6-.7z"/>',
   pose: '<circle cx="12" cy="4" r="2"/><path d="M12 6v7l-4 8M12 13l5 3 2 5M12 8l-6 3M12 8l5-4"/><path d="M3 21h4" stroke-dasharray="2 2"/>'
 };
