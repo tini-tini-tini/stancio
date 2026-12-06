@@ -26,6 +26,7 @@ export function frameFeatures(n, w, W, H) {
     kneesUp: kn.y < hp.y - .02 * H ? 1 : 0,
     wristsUp: P(15).y < P(0).y && P(16).y < P(0).y ? 1 : 0,
     wristsAboveSh: wr.y < sh.y ? 1 : 0,
+    pikeUp: hp.y < sh.y - .3 * torso && wr.y > sh.y ? 1 : 0,   // V inversé : bassin nettement au-dessus des épaules, mains au sol
     kneeL: A(23, 25, 27), kneeR: A(24, 26, 28),
     hipL: A(11, 23, 25), hipR: A(12, 24, 26),
     elbow: (A(11, 13, 15) + A(12, 14, 16)) / 2,
@@ -67,6 +68,7 @@ export function classify(F) {
   if (R.elbow > 45 && above > .8 && R.shY > .45) return { ex: 'pullup', why };   // traction : ce sont les épaules qui montent vers les mains
   if (prone >= .8) {
     if (legAlt) return { ex: 'climbers', why };
+    if (R.elbow > 30 && mean(col('pikeUp')) > .6 && mean(col('legVis')) > .6 && (mean(col('hipL')) + mean(col('hipR'))) / 2 < 130) return { ex: 'pike', why };   // hanches pliées en V
     if (R.elbow > 30) return { ex: 'pushup', why };
     return { ex: moving ? null : 'plank', why };
   }

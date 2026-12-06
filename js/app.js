@@ -86,6 +86,7 @@ const newRep = () => ({ phase: 'rest', p: 0, max: 0, t0: 0, tLeave: 0, tPeak: 0,
 class Player {
   constructor(i) { this.i = i; this.sm = null; this.lastSeen = 0; this.cal = {}; this.track = null; this.resetSession(); }
   resetSession() {
+    this.restFix = {}; this.vh = [];
     this.S = { reps: 0, good: 0, partial: 0, list: [], faults: {}, hold: 0, clean: 0, durs: [], vel: [], asym: [], shape: [] };
     this.ft = null; this.yaw0 = null; this.formRep = null; this.formEnd = false; this.univ = null; this.univN = 0; this.univT = 0; this.univLast = 0; this.mvBuf = []; this.partStreak = 0;
     this.base = { reps: 0, good: 0, hold: 0 }; this.blockVel = []; this.velLoss = 0; this.velWarned = 0; this.replays = []; this.steps = [];
@@ -368,10 +369,33 @@ function smooth(pl, w, n, tSec) {
 
 /* ============ calibration personnelle ============ */
 function thresholds(pl, ex) {
+  const fix = pl.restFix?.[curExId()], th = thresholds0(pl, ex);
+  return fix == null ? th : { ...th, rest: fix };
+}
+function thresholds0(pl, ex) {
   const cal = pl.cal[curExId()];
   if (cal?.done) return cal;
   if ($('tCalib').checked && ex.calTol) { const dir = Math.sign(ex.peak - ex.rest); return { rest: ex.rest, peak: ex.peak - dir * ex.calTol, easing: true }; }
   return { rest: ex.rest, peak: ex.peak };
+}
+/* Position de repos décalée : certains angles de caméra faussent la mesure au repos (ex. squat de face où le genou
+   « debout » est vu à 135° au lieu de 170°). Si la personne enchaîne des cycles nets sans jamais revenir dans la zone
+   de repos, on adopte le repos qu'on observe vraiment. */
+function checkRestDrift(pl, ex, v, th, now) {
+  const id = curExId(), R = pl.rep; (pl.vh ??= []).push([now, v]); while (pl.vh.length && now - pl.vh[0][0] > 7000) pl.vh.shift();
+  if (R.phase !== 'move' || now - R.t0 < 4000 || pl.vh.length < 30 || pl.restFix?.[id] != null) return;
+  const vs = pl.vh.map(x => x[1]).sort((a, b) => a - b), lo = vs[Math.floor(vs.length * .1)], hi = vs[Math.floor(vs.length * .9)];
+  const dir = Math.sign(ex.peak - ex.rest), range = Math.abs(th.peak - th.rest), restObs = dir < 0 ? hi : lo;
+  if (Math.abs(hi - lo) < .5 * range || (restObs - th.rest) / (th.peak - th.rest) < ENG.pOut + .05) return;
+  const mid = (hi + lo) / 2; let cross = 0; for (let i = 1; i < pl.vh.length; i++) if ((pl.vh[i - 1][1] - mid) * (pl.vh[i][1] - mid) < 0) cross++;
+  if (cross < 4) return;   // au moins 2 cycles : ce n'est pas une pause à mi-hauteur
+  (pl.restFix ??= {})[id] = restObs; Object.assign(R, { phase: 'rest', restExt: null, up: 0, dn: 0 });
+  // on recompte les cycles déjà faits pendant le blocage, avec le repos corrigé
+  let ph = 0, mx = 0, t0 = 0, n = 0;
+  for (const [t, x] of pl.vh) { const q = (x - restObs) / (th.peak - restObs);
+    if (!ph && q > ENG.pIn) { ph = 1; mx = q; t0 = t; } else if (ph) { mx = Math.max(mx, q); if (q < ENG.pOut) { ph = 0; if (mx >= .9 && (t - t0) / 1000 >= (ex.minDur || 0)) { countRep(pl, new Set(), (t - t0) / 1000, null); n++; } } } }
+  if (n) cue(`Repos recalé : ${n} répétition${n > 1 ? 's' : ''} rattrapée${n > 1 ? 's' : ''}`, 'info', 1500, pl);
+  if (DEBUG) dbg.log.push(['restFix', id, +restObs.toFixed(1)]);
 }
 function addCalSample(pl, ex, vRest, vPeak) {
   if (!$('tCalib').checked || !ex.calTol || vRest == null || vPeak == null) return;
@@ -587,6 +611,7 @@ function analyseReps(pl, c, ex, now, run) {
   const th = thresholds(pl, ex), v = ex.metric(c);
   updateLeanBase(pl, c, pl.rep.phase === 'rest' && pl.rep.p < .12);
   stepMachine(pl, pl.rep, v, th, ex, c, now, run);
+  if (run && c.visible >= ENG.minVis) checkRestDrift(pl, ex, v, th, now);
   pl.p = pl.rep.p;
   runChecks(pl, c, ex, pl.rep.phase === 'rest' ? Math.min(pl.p, .2) : pl.p, run, pl.rep);
   addLabels(pl, c, ex);
